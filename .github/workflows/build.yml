@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill5.yml'
+      - '.github/workflows/GreyFill6.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill5.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill6.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -1500,7 +1500,7 @@ jobs:
                   replay()
               }
 
-              fun setWandSpread(v: Float) {
+              fun changeWandSpread(v: Float) {
                   wandSpread = v
                   refreshWand()
               }
@@ -2376,7 +2376,7 @@ jobs:
                   if (wandOn) {
                       SliderRow("Spread", wandSpread, 0f..1f, (wandSpread * 100).roundToInt().toString() + "%") {
                           wandSpread = it
-                          view.setWandSpread(it)
+                          view.changeWandSpread(it)
                       }
                   } else {
                       SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
@@ -2865,7 +2865,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill5.yml bundle/ || true
+          cp .github/workflows/GreyFill6.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
