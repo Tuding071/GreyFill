@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill1.yml'
+      - '.github/workflows/GreyFill2.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill1.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill2.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -426,6 +426,286 @@ jobs:
               }
           }
           GF_EOF
+          cat > app/src/main/java/com/grey/fill/Engine.kt <<'GF_EOF'
+          package com.grey.fill
+
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
+          import kotlin.math.ceil
+          import kotlin.math.floor
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sqrt
+
+          /** Remembers the original pixels of every 64x64 tile a stroke touches, so the stroke can be undone. */
+          class Tiles(private val bmp: Bitmap) {
+              private val T = 64
+              private val nx = (bmp.width + T - 1) / T
+              private val saved = HashMap<Int, IntArray>()
+
+              fun touch(x0: Int, y0: Int, x1: Int, y1: Int) {
+                  if (x1 <= x0 || y1 <= y0) return
+                  for (ty in y0 / T..(y1 - 1) / T) for (tx in x0 / T..(x1 - 1) / T) {
+                      val key = ty * nx + tx
+                      if (saved.containsKey(key)) continue
+                      val px = tx * T
+                      val py = ty * T
+                      val w = minOf(T, bmp.width - px)
+                      val h = minOf(T, bmp.height - py)
+                      val a = IntArray(w * h)
+                      bmp.getPixels(a, 0, w, px, py, w, h)
+                      saved[key] = a
+                  }
+              }
+
+              fun isEmpty() = saved.isEmpty()
+
+              fun revert() {
+                  for ((key, a) in saved) {
+                      val px = (key % nx) * T
+                      val py = (key / nx) * T
+                      val w = minOf(T, bmp.width - px)
+                      val h = minOf(T, bmp.height - py)
+                      bmp.setPixels(a, 0, w, px, py, w, h)
+                  }
+              }
+
+              fun patches(): List<Patch> {
+                  val out = ArrayList<Patch>()
+                  for ((key, a) in saved) {
+                      val px = (key % nx) * T
+                      val py = (key / nx) * T
+                      val w = minOf(T, bmp.width - px)
+                      val h = minOf(T, bmp.height - py)
+                      val now = IntArray(w * h)
+                      bmp.getPixels(now, 0, w, px, py, w, h)
+                      out.add(Patch(px, py, w, h, a, now))
+                  }
+                  return out
+              }
+          }
+
+          /** A source of pixels for a brush. at() returns ARGB; alpha 0 means "nothing here". */
+          interface Src {
+              fun prepare(x0: Int, y0: Int, w: Int, h: Int)
+              fun at(x: Int, y: Int): Int
+          }
+
+          private fun ch(p00: Int, p10: Int, p01: Int, p11: Int, fx: Float, fy: Float, s: Int): Int {
+              val a = (p00 ushr s) and 255
+              val b = (p10 ushr s) and 255
+              val c = (p01 ushr s) and 255
+              val d = (p11 ushr s) and 255
+              val top = a + (b - a) * fx
+              val bot = c + (d - c) * fx
+              return (top + (bot - top) * fy + 0.5f).toInt().coerceIn(0, 255)
+          }
+
+          /** (sx, sy) is in pixel units of the buffer, 0..w / 0..h. Returns 0 when outside. */
+          fun bilinear(b: IntArray, w: Int, h: Int, sx: Float, sy: Float): Int {
+              if (w <= 0 || h <= 0 || sx < 0f || sy < 0f || sx >= w || sy >= h) return 0
+              val u = sx - 0.5f
+              val v = sy - 0.5f
+              var x0 = floor(u).toInt()
+              var y0 = floor(v).toInt()
+              val fx = u - x0
+              val fy = v - y0
+              val x1 = min(w - 1, x0 + 1)
+              val y1 = min(h - 1, y0 + 1)
+              x0 = max(0, x0)
+              y0 = max(0, y0)
+              val p00 = b[y0 * w + x0]
+              val p10 = b[y0 * w + x1]
+              val p01 = b[y1 * w + x0]
+              val p11 = b[y1 * w + x1]
+              return (ch(p00, p10, p01, p11, fx, fy, 24) shl 24) or (ch(p00, p10, p01, p11, fx, fy, 16) shl 16) or
+                  (ch(p00, p10, p01, p11, fx, fy, 8) shl 8) or ch(p00, p10, p01, p11, fx, fy, 0)
+          }
+
+          class ColorSrc(private val c: Int) : Src {
+              override fun prepare(x0: Int, y0: Int, w: Int, h: Int) {}
+              override fun at(x: Int, y: Int): Int = c or (255 shl 24)
+          }
+
+          /** Same-position pixels of another bitmap (used by the Restore brush). */
+          class BufSrc(private val other: Bitmap) : Src {
+              private var buf = IntArray(0)
+              private var bx = 0
+              private var by = 0
+              private var bw = 0
+              override fun prepare(x0: Int, y0: Int, w: Int, h: Int) {
+                  bx = x0; by = y0; bw = w
+                  if (buf.size < w * h) buf = IntArray(w * h)
+                  other.getPixels(buf, 0, w, x0, y0, w, h)
+              }
+              override fun at(x: Int, y: Int): Int = buf[(y - by) * bw + (x - bx)]
+          }
+
+          /** Clone from the same image: src = B + M * (d - A). */
+          class SelfSrc(
+              private val bmp: Bitmap,
+              private val ax: Float, private val ay: Float, private val bx: Float, private val by: Float,
+              private val m11: Float, private val m12: Float, private val m21: Float, private val m22: Float
+          ) : Src {
+              private var buf = IntArray(0)
+              private var rx = 0
+              private var ry = 0
+              private var rw = 0
+              private var rh = 0
+
+              fun map(x: Float, y: Float): FloatArray =
+                  floatArrayOf(bx + m11 * (x - ax) + m12 * (y - ay), by + m21 * (x - ax) + m22 * (y - ay))
+
+              override fun prepare(x0: Int, y0: Int, w: Int, h: Int) {
+                  var minX = 1e9f
+                  var minY = 1e9f
+                  var maxX = -1e9f
+                  var maxY = -1e9f
+                  for (c in 0..3) {
+                      val q = map((x0 + (c and 1) * w).toFloat(), (y0 + (c shr 1) * h).toFloat())
+                      minX = min(minX, q[0]); maxX = max(maxX, q[0])
+                      minY = min(minY, q[1]); maxY = max(maxY, q[1])
+                  }
+                  rx = max(0, floor(minX).toInt() - 1)
+                  ry = max(0, floor(minY).toInt() - 1)
+                  val ex = min(bmp.width, ceil(maxX).toInt() + 2)
+                  val ey = min(bmp.height, ceil(maxY).toInt() + 2)
+                  rw = max(0, ex - rx)
+                  rh = max(0, ey - ry)
+                  if (rw * rh > buf.size) buf = IntArray(rw * rh)
+                  if (rw > 0 && rh > 0) bmp.getPixels(buf, 0, rw, rx, ry, rw, rh)
+              }
+
+              override fun at(x: Int, y: Int): Int {
+                  val q = map(x + 0.5f, y + 0.5f)
+                  return bilinear(buf, rw, rh, q[0] - rx, q[1] - ry)
+              }
+          }
+
+          /** A second image placed over the photo; hm maps photo coords to layer coords (a 3x3 homography). */
+          class LayerSrc(
+              private val px: IntArray, private val lw: Int, private val lh: Int, private val hm: FloatArray,
+              private val dr: Float, private val dg: Float, private val db: Float, private val feather: Float
+          ) : Src {
+              override fun prepare(x0: Int, y0: Int, w: Int, h: Int) {}
+              override fun at(x: Int, y: Int): Int {
+                  val fx = x + 0.5f
+                  val fy = y + 0.5f
+                  val w = hm[6] * fx + hm[7] * fy + hm[8]
+                  if (w > -1e-9f && w < 1e-9f) return 0
+                  val sx = (hm[0] * fx + hm[1] * fy + hm[2]) / w
+                  val sy = (hm[3] * fx + hm[4] * fy + hm[5]) / w
+                  val c = bilinear(px, lw, lh, sx, sy)
+                  var a = c ushr 24
+                  if (a == 0) return 0
+                  if (feather > 0f) {
+                      val e = min(min(sx, lw - sx), min(sy, lh - sy))
+                      if (e < feather) a = (a * (e / feather)).toInt()
+                  }
+                  if (a <= 0) return 0
+                  val r = (((c shr 16) and 255) + dr).toInt().coerceIn(0, 255)
+                  val g = (((c shr 8) and 255) + dg).toInt().coerceIn(0, 255)
+                  val b = ((c and 255) + db).toInt().coerceIn(0, 255)
+                  return (a shl 24) or (r shl 16) or (g shl 8) or b
+              }
+          }
+
+          object Engine {
+              fun blend(cur: Int, s: Int, a: Float): Int {
+                  val ca = cur ushr 24
+                  val cr = (cur shr 16) and 255
+                  val cg = (cur shr 8) and 255
+                  val cb = cur and 255
+                  val r = (cr + (((s shr 16) and 255) - cr) * a + 0.5f).toInt().coerceIn(0, 255)
+                  val g = (cg + (((s shr 8) and 255) - cg) * a + 0.5f).toInt().coerceIn(0, 255)
+                  val b = (cb + ((s and 255) - cb) * a + 0.5f).toInt().coerceIn(0, 255)
+                  val na = (ca + ((255 - ca) * a + 0.5f).toInt()).coerceIn(0, 255)
+                  return (na shl 24) or (r shl 16) or (g shl 8) or b
+              }
+
+              /** One round soft dab. soft 0 = hard edge, 1 = fully soft. flow = strength per dab. */
+              fun dab(bmp: Bitmap, tiles: Tiles, cx: Float, cy: Float, r: Float, soft: Float, flow: Float, src: Src) {
+                  val x0 = max(0, floor(cx - r).toInt())
+                  val y0 = max(0, floor(cy - r).toInt())
+                  val x1 = min(bmp.width, ceil(cx + r).toInt() + 1)
+                  val y1 = min(bmp.height, ceil(cy + r).toInt() + 1)
+                  if (x1 <= x0 || y1 <= y0) return
+                  tiles.touch(x0, y0, x1, y1)
+                  val w = x1 - x0
+                  val h = y1 - y0
+                  val cur = IntArray(w * h)
+                  bmp.getPixels(cur, 0, w, x0, y0, w, h)
+                  src.prepare(x0, y0, w, h)
+                  val r2 = r * r
+                  val inner = r * (1f - soft)
+                  val inner2 = inner * inner
+                  val span = max(r - inner, 1e-3f)
+                  for (yy in 0 until h) {
+                      val dy = y0 + yy + 0.5f - cy
+                      for (xx in 0 until w) {
+                          val dx = x0 + xx + 0.5f - cx
+                          val d2 = dx * dx + dy * dy
+                          if (d2 > r2) continue
+                          var a = flow
+                          if (d2 > inner2) {
+                              val t = (sqrt(d2) - inner) / span
+                              a *= 1f - t * t * (3f - 2f * t)
+                          }
+                          val s = src.at(x0 + xx, y0 + yy)
+                          val sa = s ushr 24
+                          if (sa == 0) continue
+                          a *= sa / 255f
+                          val i = yy * w + xx
+                          cur[i] = blend(cur[i], s, a)
+                      }
+                  }
+                  bmp.setPixels(cur, 0, w, x0, y0, w, h)
+              }
+
+              /** Paint a whole rectangle from a source (used by Place). */
+              fun region(bmp: Bitmap, tiles: Tiles, x0: Int, y0: Int, x1: Int, y1: Int, flow: Float, src: Src) {
+                  val cx0 = max(0, x0)
+                  val cy0 = max(0, y0)
+                  val cx1 = min(bmp.width, x1)
+                  val cy1 = min(bmp.height, y1)
+                  if (cx1 <= cx0 || cy1 <= cy0) return
+                  tiles.touch(cx0, cy0, cx1, cy1)
+                  val w = cx1 - cx0
+                  var y = cy0
+                  while (y < cy1) {
+                      val h = min(128, cy1 - y)
+                      val cur = IntArray(w * h)
+                      bmp.getPixels(cur, 0, w, cx0, y, w, h)
+                      src.prepare(cx0, y, w, h)
+                      for (yy in 0 until h) for (xx in 0 until w) {
+                          val s = src.at(cx0 + xx, y + yy)
+                          val sa = s ushr 24
+                          if (sa == 0) continue
+                          val i = yy * w + xx
+                          cur[i] = blend(cur[i], s, flow * sa / 255f)
+                      }
+                      bmp.setPixels(cur, 0, w, cx0, y, w, h)
+                      y += h
+                  }
+              }
+
+              /** Corners of the layer bitmap in the order TL, TR, BR, BL (mirrored when flipped). */
+              fun srcCorners(lw: Int, lh: Int, flip: Boolean): FloatArray {
+                  val w = lw.toFloat()
+                  val h = lh.toFloat()
+                  return if (flip) floatArrayOf(w, 0f, 0f, 0f, 0f, h, w, h) else floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
+              }
+
+              /** photo coords -> layer coords, as 9 matrix values (perspective included). */
+              fun homog(quad: FloatArray, lw: Int, lh: Int, flip: Boolean): FloatArray? {
+                  val m = Matrix()
+                  if (!m.setPolyToPoly(quad, 0, srcCorners(lw, lh, flip), 0, 4)) return null
+                  val v = FloatArray(9)
+                  m.getValues(v)
+                  return v
+              }
+          }
+          GF_EOF
           cat > app/src/main/java/com/grey/fill/MarkView.kt <<'GF_EOF'
           package com.grey.fill
 
@@ -442,20 +722,77 @@ jobs:
           import android.view.ScaleGestureDetector
           import android.view.View
           import java.nio.ByteBuffer
+          import kotlin.math.atan2
+          import kotlin.math.ceil
+          import kotlin.math.cos
+          import kotlin.math.floor
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          const val M_MARK = 0
+          const val M_RESTORE = 1
+          const val M_CLONE = 2
+          const val M_PATCH = 3
+          const val M_DRAW = 4
+
+          const val K_STROKE = 0
+          const val K_FILL = 1
+          const val K_EDIT = 2
+          const val K_CLEAR = 3
 
           class Stroke(val path: Path, val width: Float, val erase: Boolean)
-          class Action(val stroke: Stroke?, val patches: List<Patch>, val cleared: List<Stroke>)
+
+          class Action(val kind: Int, val stroke: Stroke?, val patches: List<Patch>, val cleared: List<Stroke>) {
+              var bytes = 0L
+              init {
+                  for (p in patches) bytes += (p.old.size + p.new.size) * 4L
+              }
+          }
 
           class MarkView(ctx: Context) : View(ctx) {
               var bmp: Bitmap? = null
               private var mask: Bitmap? = null
               private var maskCanvas: Canvas? = null
+              private var before: Bitmap? = null
               private val mat = Matrix()
               private val inv = Matrix()
               private val strokes = ArrayList<Stroke>()
               private val actions = ArrayList<Action>()
               private var cur: Stroke? = null
-              private var mode = 0
+
+              // tool settings (set by the activity)
+              var mode = M_MARK
+              var brushDp = 24f
+              var soft = 0.5f
+              var flow = 0.6f
+              var erase = false
+              var opacity = 0.5f
+              var drawColor = Color.RED
+              var lineMode = false
+              var aligned = true
+              var flipClone = false
+              var cloneScale = 1f
+              var cloneRot = 0f
+              var pickSource = false
+              var pickColor = false
+              var patchMove = true
+              var patchFlip = false
+              var matchAmt = 0f
+              var feather = 0f
+              var placeOpacity = 1f
+              var lockedFn: () -> Boolean = { false }
+              var onChange: (() -> Unit)? = null
+              var onMsg: ((String) -> Unit)? = null
+              var onColor: ((Int) -> Unit)? = null
+              var onPickDone: (() -> Unit)? = null
+
+              val hasImage: Boolean get() = bmp != null
+              val hasLayer: Boolean get() = layerPx != null
+
+              // gesture state
+              private var gm = 0 // 0 idle, 1 mask stroke, 2 pixel stroke, 3 canvas pan/zoom
               private var lx = 0f
               private var ly = 0f
               private var tx = 0f
@@ -464,15 +801,48 @@ jobs:
               private var fy = 0f
               private var peeking = false
 
-              var brushDp = 24f
-              var erase = false
-              var opacity = 0.5f
-              var onChange: (() -> Unit)? = null
-              val hasImage: Boolean get() = bmp != null
+              // pixel stroke state
+              private var session: Tiles? = null
+              private var curSrc: Src? = null
+              private var px0 = 0f
+              private var py0 = 0f
+              private var ex = 0f
+              private var ey = 0f
+              private var moved = false
+              private var crossX = 0f
+              private var crossY = 0f
+
+              // clone state
+              private var srcSet = false
+              private var srcX = 0f
+              private var srcY = 0f
+              private var anchorsValid = false
+              private var cAx = 0f
+              private var cAy = 0f
+              private var cBx = 0f
+              private var cBy = 0f
+
+              // layer (second image) state
+              private var layerBmp: Bitmap? = null
+              private var layerPx: IntArray? = null
+              private var lw = 0
+              private var lh = 0
+              private val quad = FloatArray(8)
+              private var shiftR = 0f
+              private var shiftG = 0f
+              private var shiftB = 0f
+              private var lg = 0
+              private var lc = 0
+              private var lPrevDist = 0f
+              private var lPrevAng = 0f
+              private var lPrevCx = 0f
+              private var lPrevCy = 0f
 
               private val dens = ctx.resources.displayMetrics.density
               private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val ghost = Paint(Paint.FILTER_BITMAP_FLAG)
               private val tint = Paint()
+              private val copyPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
               private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                   style = Paint.Style.STROKE
                   strokeCap = Paint.Cap.ROUND
@@ -484,15 +854,20 @@ jobs:
                   color = Color.WHITE
                   strokeWidth = 2f * dens
               }
+              private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.CYAN
+                  strokeWidth = 2f * dens
+              }
+              private val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.FILL
+                  color = Color.WHITE
+              }
               private val clearMode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
 
               private val sd = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                   override fun onScale(d: ScaleGestureDetector): Boolean {
-                      val s = scale()
-                      val t = (s * d.scaleFactor).coerceIn(fitScale() * 0.5f, 40f)
-                      val f = t / s
-                      mat.postScale(f, f, d.focusX, d.focusY)
-                      invalidate()
+                      zoomBy(d.scaleFactor, d.focusX, d.focusY)
                       return true
                   }
               })
@@ -513,15 +888,28 @@ jobs:
                   return minOf(width / b.width.toFloat(), height / b.height.toFloat())
               }
 
+              private fun zoomBy(factor: Float, cx: Float, cy: Float) {
+                  val s = scale()
+                  val t = (s * factor).coerceIn(fitScale() * 0.5f, 40f)
+                  val f = t / s
+                  mat.postScale(f, f, cx, cy)
+                  invalidate()
+              }
+
               fun setImage(b: Bitmap) {
                   bmp = b
                   val mk = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ALPHA_8)
                   mask = mk
                   maskCanvas = Canvas(mk)
+                  before = null
                   strokes.clear()
                   actions.clear()
                   cur = null
+                  session = null
                   peeking = false
+                  srcSet = false
+                  anchorsValid = false
+                  discardLayer()
                   fit()
                   onChange?.invoke()
               }
@@ -540,6 +928,7 @@ jobs:
                   fit()
               }
 
+              // ---------- drawing the view ----------
               override fun onDraw(c: Canvas) {
                   c.drawColor(0xFF0E0E0E.toInt())
                   val b = bmp ?: return
@@ -550,7 +939,44 @@ jobs:
                       tint.color = Color.argb((opacity * 255).toInt().coerceIn(0, 255), 255, 40, 40)
                       c.drawBitmap(mk, mat, tint)
                   }
-                  if (mode == 1) c.drawCircle(tx, ty, brushDp * dens / 2f, ring)
+                  val lb = layerBmp
+                  if (lb != null && mode == M_PATCH) {
+                      val lm = layerMatrix()
+                      if (lm != null) {
+                          val m = Matrix(mat)
+                          m.preConcat(lm)
+                          ghost.alpha = if (patchMove) 170 else 80
+                          c.drawBitmap(lb, m, ghost)
+                          if (patchMove) {
+                              val q = quad.copyOf()
+                              mat.mapPoints(q)
+                              for (i in 0..3) {
+                                  val j = (i + 1) % 4
+                                  c.drawLine(q[2 * i], q[2 * i + 1], q[2 * j], q[2 * j + 1], cross)
+                                  c.drawCircle(q[2 * i], q[2 * i + 1], 9f * dens, handle)
+                              }
+                          }
+                      }
+                  }
+                  if (mode == M_CLONE) {
+                      if (srcSet) drawCross(c, srcX, srcY)
+                      if (gm == 2) drawCross(c, crossX, crossY)
+                  }
+                  if (gm == 2 && mode == M_DRAW && lineMode && moved) {
+                      val p = floatArrayOf(px0, py0, ex, ey)
+                      mat.mapPoints(p)
+                      c.drawLine(p[0], p[1], p[2], p[3], ring)
+                  }
+                  if (gm == 1 || gm == 2) c.drawCircle(tx, ty, brushDp * dens / 2f, ring)
+              }
+
+              private fun drawCross(c: Canvas, x: Float, y: Float) {
+                  val p = floatArrayOf(x, y)
+                  mat.mapPoints(p)
+                  val r = 10f * dens
+                  c.drawLine(p[0] - r, p[1], p[0] + r, p[1], cross)
+                  c.drawLine(p[0], p[1] - r, p[0], p[1] + r, cross)
+                  c.drawCircle(p[0], p[1], r * 0.5f, cross)
               }
 
               private fun toImg(x: Float, y: Float): FloatArray {
@@ -560,6 +986,7 @@ jobs:
                   return p
               }
 
+              // ---------- mask strokes (Mark tool) ----------
               private fun setPaint(s: Stroke) {
                   strokePaint.strokeWidth = s.width
                   strokePaint.xfermode = if (s.erase) clearMode else null
@@ -594,7 +1021,7 @@ jobs:
                   val s = cur ?: return
                   cur = null
                   strokes.add(s)
-                  actions.add(Action(s, emptyList(), emptyList()))
+                  actions.add(Action(K_STROKE, s, emptyList(), emptyList()))
                   trim()
                   onChange?.invoke()
               }
@@ -603,10 +1030,6 @@ jobs:
                   if (cur == null) return
                   cur = null
                   replay()
-              }
-
-              private fun trim() {
-                  while (actions.size > 40) actions.removeAt(0)
               }
 
               private fun replay() {
@@ -619,6 +1042,150 @@ jobs:
                   invalidate()
               }
 
+              private fun trim() {
+                  var total = 0L
+                  for (a in actions) total += a.bytes
+                  while (actions.size > 60 || (total > 160_000_000L && actions.size > 1)) {
+                      total -= actions[0].bytes
+                      actions.removeAt(0)
+                  }
+              }
+
+              // ---------- pixel strokes (Restore, Clone, Patch paint, Draw) ----------
+              private fun radiusImg(): Float = min(300f, max(0.5f, brushDp * dens / 2f / scale()))
+
+              private fun makeSource(ix: Float, iy: Float): Src? {
+                  val b = bmp ?: return null
+                  when (mode) {
+                      M_RESTORE -> {
+                          val bf = before
+                          if (bf == null) { onMsg?.invoke("Nothing to restore yet - run a Fill first"); return null }
+                          return BufSrc(bf)
+                      }
+                      M_DRAW -> return ColorSrc(drawColor)
+                      M_CLONE -> {
+                          if (!srcSet) { onMsg?.invoke("Tap Source, then tap the spot to copy from"); return null }
+                          if (!aligned || !anchorsValid) {
+                              cAx = ix; cAy = iy; cBx = srcX; cBy = srcY
+                              anchorsValid = true
+                          }
+                          val th = Math.toRadians(cloneRot.toDouble()).toFloat()
+                          val c = cos(th)
+                          val s = sin(th)
+                          val k = 1f / max(0.05f, cloneScale)
+                          val f = if (flipClone) -1f else 1f
+                          return SelfSrc(b, cAx, cAy, cBx, cBy, c * k * f, -s * k, s * k * f, c * k)
+                      }
+                      M_PATCH -> {
+                          val px = layerPx
+                          if (px == null) { onMsg?.invoke("Load an image first (Image button)"); return null }
+                          val hm = Engine.homog(quad, lw, lh, patchFlip)
+                          if (hm == null) { onMsg?.invoke("The layer is too distorted"); return null }
+                          return LayerSrc(px, lw, lh, hm, shiftR, shiftG, shiftB, feather)
+                      }
+                  }
+                  return null
+              }
+
+              private fun startPixel(x: Float, y: Float): Boolean {
+                  val b = bmp ?: return false
+                  val p = toImg(x, y)
+                  val s = makeSource(p[0], p[1]) ?: return false
+                  curSrc = s
+                  session = Tiles(b)
+                  tx = x; ty = y
+                  lx = p[0]; ly = p[1]
+                  px0 = p[0]; py0 = p[1]; ex = p[0]; ey = p[1]
+                  moved = false
+                  if (!(mode == M_DRAW && lineMode)) stampAt(p[0], p[1])
+                  invalidate()
+                  return true
+              }
+
+              private fun stampAt(ix: Float, iy: Float) {
+                  val b = bmp ?: return
+                  val s = curSrc ?: return
+                  val t = session ?: return
+                  Engine.dab(b, t, ix, iy, radiusImg(), soft, flow, s)
+                  if (s is SelfSrc) {
+                      val q = s.map(ix, iy)
+                      crossX = q[0]; crossY = q[1]
+                  }
+              }
+
+              private fun movePixel(x: Float, y: Float) {
+                  tx = x; ty = y
+                  val p = toImg(x, y)
+                  if (mode == M_DRAW && lineMode) {
+                      ex = p[0]; ey = p[1]; moved = true
+                      invalidate()
+                      return
+                  }
+                  val dist = hypot(p[0] - lx, p[1] - ly)
+                  val sp = max(1f, radiusImg() * 0.2f)
+                  if (dist >= sp) {
+                      val n = (dist / sp).toInt()
+                      val steps = min(n, 60)
+                      val ux = (p[0] - lx) / dist
+                      val uy = (p[1] - ly) / dist
+                      for (i in 1..steps) stampAt(lx + ux * sp * i, ly + uy * sp * i)
+                      if (n > steps) { lx = p[0]; ly = p[1] } else { lx += ux * sp * steps; ly += uy * sp * steps }
+                  }
+                  invalidate()
+              }
+
+              private fun stampLine(ax: Float, ay: Float, bx: Float, by: Float) {
+                  val d = hypot(bx - ax, by - ay)
+                  val sp = max(1f, radiusImg() * 0.2f)
+                  val n = min(3000, max(1, (d / sp).toInt()))
+                  for (i in 0..n) {
+                      val t = i.toFloat() / n
+                      stampAt(ax + (bx - ax) * t, ay + (by - ay) * t)
+                  }
+              }
+
+              private fun endPixel() {
+                  val t = session
+                  if (t != null && mode == M_DRAW && lineMode && moved) stampLine(px0, py0, ex, ey)
+                  session = null
+                  curSrc = null
+                  if (t != null && !t.isEmpty()) {
+                      actions.add(Action(K_EDIT, null, t.patches(), emptyList()))
+                      trim()
+                      onChange?.invoke()
+                  }
+              }
+
+              private fun cancelPixel() {
+                  session?.revert()
+                  session = null
+                  curSrc = null
+                  invalidate()
+              }
+
+              private fun doPick(x: Float, y: Float) {
+                  val b = bmp ?: return
+                  val p = toImg(x, y)
+                  val ix = p[0].toInt()
+                  val iy = p[1].toInt()
+                  if (ix !in 0 until b.width || iy !in 0 until b.height) return
+                  if (pickColor) {
+                      val c = b.getPixel(ix, iy) or (255 shl 24)
+                      drawColor = c
+                      pickColor = false
+                      onColor?.invoke(c)
+                      onPickDone?.invoke()
+                  } else if (pickSource) {
+                      srcX = p[0]; srcY = p[1]
+                      srcSet = true
+                      anchorsValid = false
+                      pickSource = false
+                      onPickDone?.invoke()
+                  }
+                  invalidate()
+              }
+
+              // ---------- touch ----------
               private fun focusAll(e: MotionEvent, skip: Int) {
                   var sx = 0f
                   var sy = 0f
@@ -630,19 +1197,29 @@ jobs:
                   if (n > 0) { fx = sx / n; fy = sy / n }
               }
 
+              private fun cancelCurrent() {
+                  if (gm == 1) cancelStroke() else if (gm == 2) cancelPixel()
+              }
+
               override fun onTouchEvent(e: MotionEvent): Boolean {
                   if (bmp == null) return true
+                  if (mode == M_PATCH && layerPx != null && patchMove) return layerTouch(e)
                   sd.onTouchEvent(e)
                   when (e.actionMasked) {
-                      MotionEvent.ACTION_DOWN -> { startStroke(e.x, e.y); mode = 1 }
+                      MotionEvent.ACTION_DOWN -> {
+                          if (pickSource || pickColor) { doPick(e.x, e.y); gm = 0; return true }
+                          if (lockedFn()) { gm = 0; return true }
+                          gm = if (mode == M_MARK) { startStroke(e.x, e.y); 1 } else if (startPixel(e.x, e.y)) 2 else 0
+                      }
                       MotionEvent.ACTION_POINTER_DOWN -> {
-                          if (mode == 1) cancelStroke()
-                          mode = 2
+                          cancelCurrent()
+                          gm = 3
                           focusAll(e, -1)
                       }
                       MotionEvent.ACTION_MOVE -> {
-                          if (mode == 1 && e.pointerCount == 1) moveStroke(e.x, e.y)
-                          else if (mode == 2 && e.pointerCount >= 2) {
+                          if (gm == 1 && e.pointerCount == 1) moveStroke(e.x, e.y)
+                          else if (gm == 2 && e.pointerCount == 1) movePixel(e.x, e.y)
+                          else if (gm == 3 && e.pointerCount >= 2) {
                               val ox = fx
                               val oy = fy
                               focusAll(e, -1)
@@ -651,14 +1228,227 @@ jobs:
                           }
                       }
                       MotionEvent.ACTION_POINTER_UP -> focusAll(e, e.actionIndex)
-                      MotionEvent.ACTION_UP -> { if (mode == 1) endStroke(); mode = 0; invalidate() }
-                      MotionEvent.ACTION_CANCEL -> { if (mode == 1) cancelStroke(); mode = 0; invalidate() }
+                      MotionEvent.ACTION_UP -> {
+                          if (gm == 1) endStroke() else if (gm == 2) endPixel()
+                          gm = 0
+                          invalidate()
+                      }
+                      MotionEvent.ACTION_CANCEL -> { cancelCurrent(); gm = 0; invalidate() }
                   }
                   return true
               }
 
+              // ---------- layer (second image) ----------
+              fun loadLayer(b: Bitmap) {
+                  val img = bmp ?: return
+                  lw = b.width
+                  lh = b.height
+                  val px = IntArray(lw * lh)
+                  b.getPixels(px, 0, lw, 0, 0, lw, lh)
+                  layerBmp = b
+                  layerPx = px
+                  val la = lw.toFloat() / lh
+                  val tw = min(img.width * 0.6f, img.height * 0.6f * la)
+                  val th = tw / la
+                  val cx = img.width / 2f
+                  val cy = img.height / 2f
+                  quad[0] = cx - tw / 2; quad[1] = cy - th / 2
+                  quad[2] = cx + tw / 2; quad[3] = cy - th / 2
+                  quad[4] = cx + tw / 2; quad[5] = cy + th / 2
+                  quad[6] = cx - tw / 2; quad[7] = cy + th / 2
+                  recalcMatch()
+                  invalidate()
+              }
+
+              fun discardLayer() {
+                  layerBmp = null
+                  layerPx = null
+                  shiftR = 0f; shiftG = 0f; shiftB = 0f
+                  invalidate()
+              }
+
+              private fun layerMatrix(): Matrix? {
+                  if (layerPx == null) return null
+                  val m = Matrix()
+                  return if (m.setPolyToPoly(Engine.srcCorners(lw, lh, patchFlip), 0, quad, 0, 4)) m else null
+              }
+
+              /** Color matching: shift the layer toward the photo's average color under it. */
+              fun recalcMatch() {
+                  shiftR = 0f; shiftG = 0f; shiftB = 0f
+                  val b = bmp ?: return
+                  val px = layerPx ?: return
+                  if (matchAmt <= 0f) return
+                  val pm = layerMatrix() ?: return
+                  var sr = 0.0; var sg = 0.0; var sb = 0.0
+                  var br = 0.0; var bg = 0.0; var bb = 0.0
+                  var n = 0
+                  val pt = FloatArray(2)
+                  for (j in 0 until 16) for (i in 0 until 16) {
+                      val u = (i + 0.5f) / 16f * lw
+                      val v = (j + 0.5f) / 16f * lh
+                      pt[0] = u; pt[1] = v
+                      pm.mapPoints(pt)
+                      val xx = pt[0].toInt()
+                      val yy = pt[1].toInt()
+                      if (pt[0] < 0f || pt[1] < 0f || xx >= b.width || yy >= b.height) continue
+                      val lp = px[min(lh - 1, v.toInt()) * lw + min(lw - 1, u.toInt())]
+                      if ((lp ushr 24) < 128) continue
+                      val bp = b.getPixel(xx, yy)
+                      sr += (lp shr 16) and 255; sg += (lp shr 8) and 255; sb += lp and 255
+                      br += (bp shr 16) and 255; bg += (bp shr 8) and 255; bb += bp and 255
+                      n++
+                  }
+                  if (n < 8) return
+                  shiftR = ((br - sr) / n * matchAmt).toFloat()
+                  shiftG = ((bg - sg) / n * matchAmt).toFloat()
+                  shiftB = ((bb - sb) / n * matchAmt).toFloat()
+              }
+
+              fun layerParamsChanged() {
+                  recalcMatch()
+                  invalidate()
+              }
+
+              private fun inQuad(x: Float, y: Float): Boolean {
+                  var inside = false
+                  var j = 3
+                  for (i in 0..3) {
+                      val xi = quad[2 * i]
+                      val yi = quad[2 * i + 1]
+                      val xj = quad[2 * j]
+                      val yj = quad[2 * j + 1]
+                      if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside
+                      j = i
+                  }
+                  return inside
+              }
+
+              private fun layerTouch(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          val p = toImg(e.x, e.y)
+                          var best = 32f * dens / scale()
+                          var ci = -1
+                          for (i in 0..3) {
+                              val d = hypot(p[0] - quad[2 * i], p[1] - quad[2 * i + 1])
+                              if (d < best) { best = d; ci = i }
+                          }
+                          if (ci >= 0) { lg = 1; lc = ci }
+                          else if (inQuad(p[0], p[1])) { lg = 2; lx = p[0]; ly = p[1] }
+                          else { lg = 3; fx = e.x; fy = e.y }
+                      }
+                      MotionEvent.ACTION_POINTER_DOWN -> {
+                          if (e.pointerCount == 2) {
+                              val cxs = (e.getX(0) + e.getX(1)) / 2f
+                              val cys = (e.getY(0) + e.getY(1)) / 2f
+                              val ci = toImg(cxs, cys)
+                              lg = if (lg == 1 || lg == 2 || inQuad(ci[0], ci[1])) 4 else 5
+                              lPrevDist = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+                              lPrevAng = atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0))
+                              lPrevCx = cxs; lPrevCy = cys
+                          }
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          when (lg) {
+                              1 -> {
+                                  val p = toImg(e.x, e.y)
+                                  quad[2 * lc] = p[0]; quad[2 * lc + 1] = p[1]
+                                  invalidate()
+                              }
+                              2 -> {
+                                  val p = toImg(e.x, e.y)
+                                  for (i in 0..3) { quad[2 * i] += p[0] - lx; quad[2 * i + 1] += p[1] - ly }
+                                  lx = p[0]; ly = p[1]
+                                  invalidate()
+                              }
+                              3 -> {
+                                  mat.postTranslate(e.x - fx, e.y - fy)
+                                  fx = e.x; fy = e.y
+                                  invalidate()
+                              }
+                              4, 5 -> if (e.pointerCount >= 2) {
+                                  val cxs = (e.getX(0) + e.getX(1)) / 2f
+                                  val cys = (e.getY(0) + e.getY(1)) / 2f
+                                  val dist = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+                                  val ang = atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0))
+                                  val f = if (lPrevDist > 1f) dist / lPrevDist else 1f
+                                  if (lg == 4) {
+                                      val c0 = toImg(lPrevCx, lPrevCy)
+                                      val c1 = toImg(cxs, cys)
+                                      val da = ang - lPrevAng
+                                      val cs = cos(da)
+                                      val sn = sin(da)
+                                      for (i in 0..3) {
+                                          val vx = quad[2 * i] - c0[0]
+                                          val vy = quad[2 * i + 1] - c0[1]
+                                          quad[2 * i] = c1[0] + (vx * cs - vy * sn) * f
+                                          quad[2 * i + 1] = c1[1] + (vx * sn + vy * cs) * f
+                                      }
+                                  } else {
+                                      zoomBy(f, cxs, cys)
+                                      mat.postTranslate(cxs - lPrevCx, cys - lPrevCy)
+                                  }
+                                  lPrevDist = dist; lPrevAng = ang; lPrevCx = cxs; lPrevCy = cys
+                                  invalidate()
+                              }
+                          }
+                      }
+                      MotionEvent.ACTION_POINTER_UP -> {
+                          if (lg == 4) layerParamsChanged()
+                          lg = 6
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          if (lg == 1 || lg == 2 || lg == 4) layerParamsChanged()
+                          lg = 0
+                      }
+                  }
+                  return true
+              }
+
+              /** Paste the whole layer onto the photo (with the feather and opacity settings). */
+              fun placeLayer() {
+                  val b = bmp ?: return
+                  val px = layerPx
+                  if (px == null) { onMsg?.invoke("Load an image first (Image button)"); return }
+                  val hm = Engine.homog(quad, lw, lh, patchFlip)
+                  if (hm == null) { onMsg?.invoke("The layer is too distorted"); return }
+                  var minX = 1e9f
+                  var minY = 1e9f
+                  var maxX = -1e9f
+                  var maxY = -1e9f
+                  for (i in 0..3) {
+                      minX = min(minX, quad[2 * i]); maxX = max(maxX, quad[2 * i])
+                      minY = min(minY, quad[2 * i + 1]); maxY = max(maxY, quad[2 * i + 1])
+                  }
+                  val x0 = max(0, floor(minX).toInt())
+                  val y0 = max(0, floor(minY).toInt())
+                  val x1 = min(b.width, ceil(maxX).toInt())
+                  val y1 = min(b.height, ceil(maxY).toInt())
+                  if (x1 <= x0 || y1 <= y0) { onMsg?.invoke("The layer is outside the photo"); return }
+                  val t = Tiles(b)
+                  Engine.region(b, t, x0, y0, x1, y1, placeOpacity, LayerSrc(px, lw, lh, hm, shiftR, shiftG, shiftB, feather))
+                  if (!t.isEmpty()) {
+                      actions.add(Action(K_EDIT, null, t.patches(), emptyList()))
+                      trim()
+                      onChange?.invoke()
+                  }
+                  invalidate()
+              }
+
+              // ---------- history ----------
+              fun snapshotBefore() {
+                  val b = bmp ?: return
+                  var s = before
+                  if (s == null || s.width != b.width || s.height != b.height) {
+                      s = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+                      before = s
+                  }
+                  Canvas(s).drawBitmap(b, 0f, 0f, copyPaint)
+              }
+
               fun applyFill(p: List<Patch>) {
-                  actions.add(Action(null, p, ArrayList(strokes)))
+                  actions.add(Action(K_FILL, null, p, ArrayList(strokes)))
                   strokes.clear()
                   mask?.eraseColor(0)
                   trim()
@@ -668,7 +1458,7 @@ jobs:
 
               fun clearMask() {
                   if (strokes.isEmpty()) return
-                  actions.add(Action(null, emptyList(), ArrayList(strokes)))
+                  actions.add(Action(K_CLEAR, null, emptyList(), ArrayList(strokes)))
                   strokes.clear()
                   mask?.eraseColor(0)
                   trim()
@@ -679,17 +1469,27 @@ jobs:
               fun undo(): Boolean {
                   if (actions.isEmpty()) return false
                   val a = actions.removeAt(actions.size - 1)
-                  val s = a.stroke
-                  if (s != null) {
-                      strokes.remove(s)
-                  } else {
-                      val b = bmp
-                      if (b != null) for (i in a.patches.indices.reversed()) {
-                          val p = a.patches[i]
-                          b.setPixels(p.old, 0, p.w, p.x, p.y, p.w, p.h)
+                  val b = bmp
+                  when (a.kind) {
+                      K_STROKE -> { val s = a.stroke; if (s != null) strokes.remove(s) }
+                      K_FILL -> {
+                          if (b != null) for (i in a.patches.indices.reversed()) {
+                              val p = a.patches[i]
+                              b.setPixels(p.old, 0, p.w, p.x, p.y, p.w, p.h)
+                          }
+                          strokes.clear()
+                          strokes.addAll(a.cleared)
                       }
-                      strokes.clear()
-                      strokes.addAll(a.cleared)
+                      K_EDIT -> {
+                          if (b != null) for (i in a.patches.indices.reversed()) {
+                              val p = a.patches[i]
+                              b.setPixels(p.old, 0, p.w, p.x, p.y, p.w, p.h)
+                          }
+                      }
+                      K_CLEAR -> {
+                          strokes.clear()
+                          strokes.addAll(a.cleared)
+                      }
                   }
                   replay()
                   onChange?.invoke()
@@ -698,7 +1498,7 @@ jobs:
 
               /** Hold-to-compare: show the photo as it was before the last fill. */
               fun peek(on: Boolean) {
-                  val a = actions.lastOrNull { it.patches.isNotEmpty() } ?: return
+                  val a = actions.lastOrNull { it.kind == K_FILL } ?: return
                   val b = bmp ?: return
                   peeking = on
                   if (on) {
@@ -743,6 +1543,8 @@ jobs:
           import androidx.activity.enableEdgeToEdge
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
           import androidx.compose.foundation.gestures.detectTapGestures
           import androidx.compose.foundation.layout.Arrangement
           import androidx.compose.foundation.layout.Box
@@ -773,6 +1575,7 @@ jobs:
           import androidx.compose.runtime.mutableIntStateOf
           import androidx.compose.runtime.mutableStateListOf
           import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
           import androidx.compose.runtime.setValue
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
@@ -795,7 +1598,7 @@ jobs:
           private fun RowScope.Btn(t: String, enabled: Boolean = true, on: Boolean = false, w: Float = 1f, onClick: () -> Unit) {
               Button(
                   onClick = onClick, enabled = enabled,
-                  modifier = Modifier.weight(w).height(44.dp),
+                  modifier = Modifier.weight(w).height(42.dp),
                   shape = RoundedCornerShape(10.dp),
                   contentPadding = PaddingValues(0.dp),
                   colors = ButtonDefaults.buttonColors(
@@ -809,7 +1612,7 @@ jobs:
 
           @Composable
           private fun SliderRow(label: String, v: Float, range: ClosedFloatingPointRange<Float>, show: String, cb: (Float) -> Unit) {
-              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(36.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(32.dp)) {
                   Text(label, color = cText, fontSize = 12.sp, modifier = Modifier.width(56.dp))
                   Slider(
                       value = v, onValueChange = cb, valueRange = range, modifier = Modifier.weight(1f),
@@ -817,7 +1620,7 @@ jobs:
                           thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color(0xFF444444)
                       )
                   )
-                  Text(show, color = cText, fontSize = 12.sp, modifier = Modifier.width(36.dp), textAlign = TextAlign.End)
+                  Text(show, color = cText, fontSize = 12.sp, modifier = Modifier.width(40.dp), textAlign = TextAlign.End)
               }
           }
 
@@ -833,11 +1636,31 @@ jobs:
               private var importPct by mutableIntStateOf(-1)
               private var selModel by mutableStateOf("")
               private var showModels by mutableStateOf(false)
+              private var showColor by mutableStateOf(false)
               private val modelNames = mutableStateListOf<String>()
+
+              private var mode by mutableIntStateOf(M_MARK)
+              private var more by mutableStateOf(false)
               private var brush by mutableFloatStateOf(24f)
               private var grow by mutableFloatStateOf(4f)
               private var opac by mutableFloatStateOf(0.5f)
+              private var soft by mutableFloatStateOf(0.5f)
+              private var flow by mutableFloatStateOf(0.6f)
               private var eraser by mutableStateOf(false)
+              private var drawColor by mutableIntStateOf(0xFFFF3030.toInt())
+              private var lineMode by mutableStateOf(false)
+              private var aligned by mutableStateOf(true)
+              private var flipClone by mutableStateOf(false)
+              private var cloneScale by mutableFloatStateOf(1f)
+              private var cloneRot by mutableFloatStateOf(0f)
+              private var pickSrcOn by mutableStateOf(false)
+              private var pickColOn by mutableStateOf(false)
+              private var patchMove by mutableStateOf(true)
+              private var patchFlip by mutableStateOf(false)
+              private var layerOn by mutableStateOf(false)
+              private var matchAmt by mutableFloatStateOf(0f)
+              private var featherAmt by mutableFloatStateOf(0f)
+              private var placeOp by mutableFloatStateOf(1f)
 
               @Volatile private var cancelFlag = false
               private var lama: Lama? = null
@@ -847,6 +1670,7 @@ jobs:
 
               private val pickImage = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) loadImage(u) }
               private val pickModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) importModel(u) }
+              private val pickLayer = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) loadLayer(u) }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -855,8 +1679,11 @@ jobs:
                       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                   )
                   view = MarkView(this)
-                  view.brushDp = brush
-                  view.opacity = opac
+                  view.lockedFn = { busy }
+                  view.onMsg = { m -> ui.post { status = m } }
+                  view.onColor = { c -> ui.post { drawColor = c } }
+                  view.onPickDone = { ui.post { pickSrcOn = false; pickColOn = false } }
+                  push()
                   selModel = prefs.getString("sel", "") ?: ""
                   refreshModels()
                   setContent { MaterialTheme(colorScheme = darkColorScheme()) { Root() } }
@@ -885,6 +1712,45 @@ jobs:
                   if (u != null) loadImage(u)
               }
 
+              /** Copy every setting into the canvas view. */
+              private fun push() {
+                  view.mode = mode
+                  view.brushDp = brush
+                  view.soft = soft
+                  view.flow = flow
+                  view.erase = eraser
+                  view.opacity = opac
+                  view.drawColor = drawColor
+                  view.lineMode = lineMode
+                  view.aligned = aligned
+                  view.flipClone = flipClone
+                  view.cloneScale = cloneScale
+                  view.cloneRot = cloneRot
+                  view.patchMove = patchMove
+                  view.patchFlip = patchFlip
+                  view.matchAmt = matchAmt
+                  view.feather = featherAmt
+                  view.placeOpacity = placeOp
+                  view.invalidate()
+              }
+
+              private fun setMode(m: Int) {
+                  mode = m
+                  more = false
+                  view.pickSource = false
+                  view.pickColor = false
+                  pickSrcOn = false
+                  pickColOn = false
+                  push()
+                  status = when (m) {
+                      M_MARK -> "Mark: paint over what to remove, then Fill"
+                      M_RESTORE -> "Restore: paint to bring back the look before the last Fill"
+                      M_CLONE -> "Clone: tap Source, tap the spot to copy from, then paint"
+                      M_PATCH -> if (layerOn) "Patch: drag to move, pinch to scale/rotate, drag corners to warp" else "Patch: tap Image to load a second photo"
+                      else -> "Draw: pick a color (or Pick from the photo), then draw"
+                  }
+              }
+
               // ---------- UI ----------
               @Composable
               private fun Root() {
@@ -893,32 +1759,36 @@ jobs:
                       Panel()
                   }
                   if (showModels) ModelDialog()
+                  if (showColor) ColorDialog()
               }
 
               @Composable
               private fun Panel() {
                   Column(
-                      Modifier.fillMaxWidth().background(cPanel).padding(8.dp),
-                      verticalArrangement = Arrangement.spacedBy(4.dp)
+                      Modifier.fillMaxWidth().background(cPanel).padding(horizontal = 8.dp, vertical = 6.dp),
+                      verticalArrangement = Arrangement.spacedBy(3.dp)
                   ) {
-                      Text(status, color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(32.dp))
-                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text(status, color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                          Btn("Mark", on = mode == M_MARK) { setMode(M_MARK) }
+                          Btn("Restore", on = mode == M_RESTORE) { setMode(M_RESTORE) }
+                          Btn("Clone", on = mode == M_CLONE) { setMode(M_CLONE) }
+                          Btn("Patch", on = mode == M_PATCH) { setMode(M_PATCH) }
+                          Btn("Draw", on = mode == M_DRAW) { setMode(M_DRAW) }
+                      }
+                      when (mode) {
+                          M_MARK -> MarkRows()
+                          M_RESTORE -> RestoreRows()
+                          M_CLONE -> CloneRows()
+                          M_PATCH -> PatchRows()
+                          else -> DrawRows()
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                           Btn("Open", enabled = !busy) { pickImage.launch(arrayOf("image/*")) }
-                          Btn("Brush", on = !eraser) { eraser = false; view.erase = false }
-                          Btn("Eraser", on = eraser) { eraser = true; view.erase = true }
                           Btn("Undo", enabled = !busy) { view.undo() }
-                          Btn("Clear", enabled = !busy) { view.clearMask() }
                           Btn("Fit") { view.fit() }
-                      }
-                      SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; view.brushDp = it }
-                      SliderRow("Grow", grow, 0f..24f, grow.roundToInt().toString()) { grow = it }
-                      SliderRow("Opacity", opac, 0.1f..1f, (opac * 100).roundToInt().toString() + "%") {
-                          opac = it; view.opacity = it; view.invalidate()
-                      }
-                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                          Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.6f) { fillClick() }
                           Box(
-                              Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp)).background(cBtn)
+                              Modifier.weight(1f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(cBtn)
                                   .pointerInput(Unit) {
                                       detectTapGestures(onPress = {
                                           view.peek(true)
@@ -935,6 +1805,128 @@ jobs:
               }
 
               @Composable
+              private fun BrushSliders() {
+                  SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
+                  SliderRow("Flow", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
+              }
+
+              @Composable
+              private fun MarkRows() {
+                  Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      Btn("Brush", on = !eraser) { eraser = false; push() }
+                      Btn("Eraser", on = eraser) { eraser = true; push() }
+                      Btn("Clear", enabled = !busy) { view.clearMask() }
+                      Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.6f) { fillClick() }
+                  }
+                  SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  SliderRow("Grow", grow, 0f..24f, grow.roundToInt().toString()) { grow = it }
+                  SliderRow("Opacity", opac, 0.1f..1f, (opac * 100).roundToInt().toString() + "%") { opac = it; push() }
+              }
+
+              @Composable
+              private fun RestoreRows() {
+                  Text(
+                      "Paints back the pixels from before your last Fill. Lower Flow and raise Soft to blend gently.",
+                      color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp)
+                  )
+                  BrushSliders()
+              }
+
+              @Composable
+              private fun CloneRows() {
+                  Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      Btn("Source", on = pickSrcOn) {
+                          pickSrcOn = !pickSrcOn
+                          view.pickSource = pickSrcOn
+                          if (pickSrcOn) status = "Tap the spot to copy from"
+                      }
+                      Btn("Aligned", on = aligned) { aligned = !aligned; push() }
+                      Btn("Flip", on = flipClone) { flipClone = !flipClone; push() }
+                      Btn("More", on = more) { more = !more }
+                  }
+                  if (!more) BrushSliders() else {
+                      SliderRow("Scale", cloneScale, 0.25f..4f, "%.2f".format(cloneScale)) { cloneScale = it; push() }
+                      SliderRow("Rotate", cloneRot, -180f..180f, cloneRot.roundToInt().toString()) { cloneRot = it; push() }
+                      SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  }
+              }
+
+              @Composable
+              private fun PatchRows() {
+                  Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      Btn("Image", enabled = hasImg && !busy) { pickLayer.launch(arrayOf("image/*")) }
+                      Btn(if (patchMove) "Move" else "Paint", enabled = layerOn, on = layerOn) {
+                          patchMove = !patchMove
+                          push()
+                          status = if (patchMove) "Move: drag, pinch/twist, drag corners" else "Paint: brush in the layer's pixels"
+                      }
+                      Btn("Flip", enabled = layerOn, on = patchFlip) { patchFlip = !patchFlip; push(); view.layerParamsChanged() }
+                      Btn("Place", enabled = layerOn && !busy) { view.placeLayer() }
+                      Btn("Done", enabled = layerOn) {
+                          view.discardLayer()
+                          layerOn = false
+                          patchMove = true
+                          push()
+                          status = "Layer removed"
+                      }
+                      Btn("More", on = more) { more = !more }
+                  }
+                  if (!more) BrushSliders() else {
+                      SliderRow("Match", matchAmt, 0f..1f, (matchAmt * 100).roundToInt().toString() + "%") {
+                          matchAmt = it; push(); view.layerParamsChanged()
+                      }
+                      SliderRow("Feather", featherAmt, 0f..200f, featherAmt.roundToInt().toString()) { featherAmt = it; push() }
+                      SliderRow("Opacity", placeOp, 0.05f..1f, (placeOp * 100).roundToInt().toString() + "%") { placeOp = it; push() }
+                  }
+              }
+
+              @Composable
+              private fun DrawRows() {
+                  Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      Box(
+                          Modifier.weight(1f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(Color(drawColor))
+                              .border(2.dp, Color.White, RoundedCornerShape(10.dp)).clickable { showColor = true },
+                          contentAlignment = Alignment.Center
+                      ) {}
+                      Btn("Pick", on = pickColOn) {
+                          pickColOn = !pickColOn
+                          view.pickColor = pickColOn
+                          if (pickColOn) status = "Tap the photo to take its color"
+                      }
+                      Btn("Free", on = !lineMode) { lineMode = false; push() }
+                      Btn("Line", on = lineMode) { lineMode = true; push() }
+                  }
+                  BrushSliders()
+              }
+
+              @Composable
+              private fun ColorDialog() {
+                  val hsv0 = remember { FloatArray(3).also { android.graphics.Color.colorToHSV(drawColor, it) } }
+                  var h by remember { mutableFloatStateOf(hsv0[0]) }
+                  var s by remember { mutableFloatStateOf(hsv0[1]) }
+                  var v by remember { mutableFloatStateOf(hsv0[2]) }
+                  fun upd() {
+                      drawColor = android.graphics.Color.HSVToColor(floatArrayOf(h, s, v))
+                      push()
+                  }
+                  AlertDialog(
+                      onDismissRequest = { showColor = false },
+                      containerColor = cPanel,
+                      confirmButton = { TextButton(onClick = { showColor = false }) { Text("OK", color = Color.White) } },
+                      title = { Text("Color", color = Color.White) },
+                      text = {
+                          Column {
+                              Box(Modifier.fillMaxWidth().height(36.dp).background(Color(drawColor)))
+                              SliderRow("Hue", h, 0f..360f, h.roundToInt().toString()) { h = it; upd() }
+                              SliderRow("Sat", s, 0f..1f, (s * 100).roundToInt().toString() + "%") { s = it; upd() }
+                              SliderRow("Bright", v, 0f..1f, (v * 100).roundToInt().toString() + "%") { v = it; upd() }
+                          }
+                      }
+                  )
+              }
+
+              @Composable
               private fun ModelDialog() {
                   AlertDialog(
                       onDismissRequest = { showModels = false },
@@ -945,7 +1937,7 @@ jobs:
                           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                               if (modelNames.isEmpty()) {
                                   Text(
-                                      "No model imported yet.\nDownload lama_fp32.onnx (big-lama) from Carve/LaMa-ONNX on Hugging Face, then import it here.",
+                                      "No model imported yet.\nImport an inpainting .onnx (big-lama or lama large 512).",
                                       color = cText, fontSize = 13.sp
                                   )
                               }
@@ -1052,42 +2044,69 @@ jobs:
                   }.start()
               }
 
-              // ---------- image ----------
+              // ---------- images ----------
+              private fun decode(u: Uri, maxSide: Int, pixCap: Long): Bitmap {
+                  var bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, u)) { dec, info, _ ->
+                      dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                      dec.isMutableRequired = true
+                      var s = 1
+                      val w = info.size.width
+                      val h = info.size.height
+                      while ((w / s).toLong() * (h / s) > pixCap) s *= 2
+                      if (s > 1) dec.setTargetSampleSize(s)
+                  }
+                  if (bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                  val mx = maxOf(bmp.width, bmp.height)
+                  if (mx > maxSide) {
+                      val f = maxSide.toFloat() / mx
+                      bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).roundToInt(), (bmp.height * f).roundToInt(), true)
+                  }
+                  if (!bmp.isMutable || bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                  return bmp
+              }
+
               private fun loadImage(u: Uri) {
                   if (busy) return
                   busy = true
                   status = "Opening..."
                   Thread {
                       try {
-                          var bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, u)) { dec, info, _ ->
-                              dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                              dec.isMutableRequired = true
-                              var s = 1
-                              val w = info.size.width
-                              val h = info.size.height
-                              while ((w / s).toLong() * (h / s) > 16_000_000L) s *= 2
-                              if (s > 1) dec.setTargetSampleSize(s)
-                          }
-                          if (bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                          val mx = maxOf(bmp.width, bmp.height)
-                          if (mx > 4096) {
-                              val f = 4096f / mx
-                              bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).roundToInt(), (bmp.height * f).roundToInt(), true)
-                          }
-                          if (!bmp.isMutable || bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                          val b = decode(u, 4096, 16_000_000L)
                           val name = queryName(u) ?: "image"
                           val mime = contentResolver.getType(u)
-                          val b = bmp
                           ui.post {
                               srcName = name
                               srcMime = mime
                               view.setImage(b)
                               hasImg = true
+                              layerOn = false
+                              patchMove = true
                               busy = false
+                              push()
                               status = "${b.width} x ${b.height}  -  paint over what to remove, then Fill"
                           }
                       } catch (t: Throwable) {
                           ui.post { busy = false; status = "Could not open image: ${t.message ?: t.javaClass.simpleName}" }
+                      }
+                  }.start()
+              }
+
+              private fun loadLayer(u: Uri) {
+                  if (busy || !hasImg) return
+                  busy = true
+                  status = "Loading layer..."
+                  Thread {
+                      try {
+                          val b = decode(u, 2048, 8_000_000L)
+                          ui.post {
+                              view.loadLayer(b)
+                              layerOn = true
+                              patchMove = true
+                              busy = false
+                              setMode(M_PATCH)
+                          }
+                      } catch (t: Throwable) {
+                          ui.post { busy = false; status = "Could not open layer: ${t.message ?: t.javaClass.simpleName}" }
                       }
                   }.start()
               }
@@ -1107,6 +2126,7 @@ jobs:
                   busy = true
                   cancelFlag = false
                   status = "Preparing..."
+                  view.snapshotBefore()
                   Thread {
                       val t0 = SystemClock.elapsedRealtime()
                       val patches = ArrayList<Patch>()
@@ -1134,133 +2154,5 @@ jobs:
                       ui.post {
                           if (patches.isNotEmpty()) view.applyFill(patches)
                           status = if (err != null) "Error: $err" + (if (patches.isNotEmpty()) " (partial result kept)" else "")
-                          else "Done: ${patches.size} area(s) in $secs s"
-                          busy = false
-                      }
-                  }.start()
-              }
-
-              // ---------- save ----------
-              private fun save() {
-                  val b = view.bmp ?: return
-                  if (busy) return
-                  busy = true
-                  status = "Saving..."
-                  Thread {
-                      try {
-                          val m = (srcMime ?: "").lowercase()
-                          val e0 = srcName.substringAfterLast('.', "").lowercase()
-                          val kind = when {
-                              m.contains("jpeg") || e0 == "jpg" || e0 == "jpeg" -> 0
-                              m.contains("webp") || e0 == "webp" -> 1
-                              else -> 2
-                          }
-                          val fmt = when (kind) {
-                              0 -> Bitmap.CompressFormat.JPEG
-                              1 -> if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP
-                              else -> Bitmap.CompressFormat.PNG
-                          }
-                          val ext = arrayOf("jpg", "webp", "png")[kind]
-                          val mime = arrayOf("image/jpeg", "image/webp", "image/png")[kind]
-                          val base = srcName.substringBeforeLast('.').ifEmpty { "image" }
-                          val fname = base + "_fill." + ext
-                          val v = ContentValues().apply {
-                              put(MediaStore.Images.Media.DISPLAY_NAME, fname)
-                              put(MediaStore.Images.Media.MIME_TYPE, mime)
-                              put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/GreyFill")
-                              put(MediaStore.Images.Media.IS_PENDING, 1)
-                          }
-                          val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
-                              ?: throw IllegalStateException("Could not create the file")
-                          val ok = contentResolver.openOutputStream(uri)!!.use { b.compress(fmt, 100, it) }
-                          if (!ok) throw IllegalStateException("Encoding failed")
-                          val v2 = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                          contentResolver.update(uri, v2, null, null)
-                          ui.post { status = "Saved: Pictures/GreyFill/$fname"; busy = false }
-                      } catch (t: Throwable) {
-                          ui.post { status = "Save failed: ${t.message ?: t.javaClass.simpleName}"; busy = false }
-                      }
-                  }.start()
-              }
-          }
-          GF_EOF
-
-      - name: Restore fixed signing keystore
-        env:
-          KS_B64: "PASTE_KEYSTORE_BASE64_HERE"
-          KS_PASS_IN: "PASTE_KEYSTORE_PASSWORD_HERE"
-        run: |
-          mkdir -p app
-          if [[ "$KS_B64" == PASTE* ]]; then
-            echo "::warning::Fixed keystore not pasted - using a temporary one (will not update over your other signed builds)"
-            keytool -genkeypair -keystore app/release.keystore -storetype pkcs12 -alias greyb -keyalg RSA -keysize 2048 -validity 36500 -storepass greyfill -keypass greyfill -dname "CN=GreyFill"
-            echo "KS_PASS=greyfill" >> "$GITHUB_ENV"
-          else
-            echo "$KS_B64" | base64 -d > app/release.keystore
-            echo "KS_PASS=$KS_PASS_IN" >> "$GITHUB_ENV"
-          fi
-
-      - name: Generate launcher icons
-        run: |
-          pip install -q pillow
-          cat > icons.py <<'GF_EOF'
-          from PIL import Image, ImageDraw
-          import os
-          sizes = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
-
-          def make(px, rnd):
-              S = px * 4
-              im = Image.new('RGBA', (S, S), (0, 0, 0, 0))
-              d = ImageDraw.Draw(im)
-              bg = (38, 38, 38, 255)
-              if rnd:
-                  d.ellipse((0, 0, S - 1, S - 1), fill=bg)
-              else:
-                  d.rounded_rectangle((0, 0, S - 1, S - 1), radius=S // 5, fill=bg)
-              red = (255, 60, 60, 255)
-              w = int(S * 0.16)
-              x0, y0, x1, y1 = S * 0.27, S * 0.73, S * 0.60, S * 0.40
-              d.line((x0, y0, x1, y1), fill=red, width=w)
-              for cx, cy in ((x0, y0), (x1, y1)):
-                  d.ellipse((cx - w / 2, cy - w / 2, cx + w / 2, cy + w / 2), fill=red)
-              cx, cy, r = S * 0.69, S * 0.29, S * 0.17
-              k = 0.25
-              pts = [(cx, cy - r), (cx + r * k, cy - r * k), (cx + r, cy), (cx + r * k, cy + r * k),
-                     (cx, cy + r), (cx - r * k, cy + r * k), (cx - r, cy), (cx - r * k, cy - r * k)]
-              d.polygon(pts, fill=(255, 255, 255, 255))
-              return im.resize((px, px), Image.LANCZOS)
-
-          for name, px in sizes.items():
-              d = f'app/src/main/res/mipmap-{name}'
-              os.makedirs(d, exist_ok=True)
-              make(px, False).save(f'{d}/ic_launcher.png')
-              make(px, True).save(f'{d}/ic_launcher_round.png')
-          GF_EOF
-          python3 icons.py
-
-      - name: Gradle wrapper
-        run: gradle wrapper --gradle-version 8.11.1 --distribution-type bin
-
-      - name: Build
-        run: ./gradlew clean assembleRelease --no-daemon
-
-      - name: Verify APK
-        run: |
-          ls -l app/build/outputs/apk/release/
-          AS=$(ls /usr/local/lib/android/sdk/build-tools/*/apksigner | sort -V | tail -1)
-          "$AS" verify --print-certs app/build/outputs/apk/release/app-arm64-v8a-release.apk | tee cert.txt
-
-      - name: Bundle
-        run: |
-          mkdir -p bundle
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
-          cp -r app/src bundle/src
-          cp .github/workflows/GreyFill1.yml bundle/ || true
-          cp cert.txt bundle/
-          { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GreyFill-${{ github.run_number }}
-          path: bundle
-          retention-days: 30
+                          else "Done: ${patches.size} area(s) in $secs s. Use Restore to blend back."
+                        
