@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill4.yml'
+      - '.github/workflows/GreyFill5.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill4.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill5.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -188,6 +188,7 @@ jobs:
           import ai.onnxruntime.TensorInfo
           import android.graphics.Bitmap
           import java.nio.ByteBuffer
+          import kotlin.math.floor
           import java.nio.ByteOrder
 
           class Patch(val x: Int, val y: Int, val w: Int, val h: Int, val old: IntArray, val new: IntArray)
@@ -263,6 +264,190 @@ jobs:
                   return u
               }
 
+              /**
+               * The model's fill often comes out a bit darker or off-color. This pulls it back:
+               * match = remove the color offset at the seam and spread it smoothly inward (like seamless cloning),
+               * tone = also move the overall brightness/color of the fill toward the surrounding ring, fading in away from the seam.
+               */
+              private fun colorFix(px: IntArray, full: IntArray, mg: ByteArray, cw: Int, ch: Int, match: Float, tone: Float) {
+                  if (match <= 0f && tone <= 0f) return
+                  val k = maxOf(1, (maxOf(cw, ch) + 63) / 64)
+                  val gw = (cw + k - 1) / k
+                  val gh = (ch + k - 1) / k
+                  val g = gw * gh
+                  val b = maxOf(2, minOf(6, k + 1))
+                  val er = erode(mg, cw, ch, b)
+                  val di = dilate(mg, cw, ch, b)
+                  val genS = FloatArray(g * 3)
+                  val genN = FloatArray(g)
+                  val outS = FloatArray(g * 3)
+                  val outN = FloatArray(g)
+                  val inCnt = IntArray(g)
+                  for (y in 0 until ch) {
+                      val row = (y / k) * gw
+                      for (x in 0 until cw) {
+                          val i = y * cw + x
+                          val c = row + x / k
+                          if (mg[i] != 0.toByte()) {
+                              inCnt[c]++
+                              if (er[i] == 0.toByte()) {
+                                  val p = full[i]
+                                  genS[c * 3] += ((p shr 16) and 255).toFloat()
+                                  genS[c * 3 + 1] += ((p shr 8) and 255).toFloat()
+                                  genS[c * 3 + 2] += (p and 255).toFloat()
+                                  genN[c] += 1f
+                              }
+                          } else if (di[i] != 0.toByte()) {
+                              val p = px[i]
+                              outS[c * 3] += ((p shr 16) and 255).toFloat()
+                              outS[c * 3 + 1] += ((p shr 8) and 255).toFloat()
+                              outS[c * 3 + 2] += (p and 255).toFloat()
+                              outN[c] += 1f
+                          }
+                      }
+                  }
+                  val inside = BooleanArray(g) { inCnt[it] > 0 }
+                  val known = BooleanArray(g)
+                  val d = FloatArray(g * 3)
+                  var kc = 0
+                  var m0 = 0f
+                  var m1 = 0f
+                  var m2 = 0f
+                  for (c in 0 until g) {
+                      if (genN[c] > 0f && outN[c] > 0f) {
+                          known[c] = true
+                          kc++
+                          for (t in 0..2) d[c * 3 + t] = outS[c * 3 + t] / outN[c] - genS[c * 3 + t] / genN[c]
+                          m0 += d[c * 3]; m1 += d[c * 3 + 1]; m2 += d[c * 3 + 2]
+                      }
+                  }
+                  val doMatch = match > 0f && kc > 0
+                  if (doMatch) {
+                      for (c in 0 until g) if (inside[c] && !known[c]) { d[c * 3] = m0 / kc; d[c * 3 + 1] = m1 / kc; d[c * 3 + 2] = m2 / kc }
+                      for (iter in 0 until 300) {
+                          for (cy in 0 until gh) for (cx in 0 until gw) {
+                              val c = cy * gw + cx
+                              if (!inside[c] || known[c]) continue
+                              var n = 0
+                              var a0 = 0f
+                              var a1 = 0f
+                              var a2 = 0f
+                              if (cx > 0 && inside[c - 1]) { a0 += d[(c - 1) * 3]; a1 += d[(c - 1) * 3 + 1]; a2 += d[(c - 1) * 3 + 2]; n++ }
+                              if (cx < gw - 1 && inside[c + 1]) { a0 += d[(c + 1) * 3]; a1 += d[(c + 1) * 3 + 1]; a2 += d[(c + 1) * 3 + 2]; n++ }
+                              if (cy > 0 && inside[c - gw]) { a0 += d[(c - gw) * 3]; a1 += d[(c - gw) * 3 + 1]; a2 += d[(c - gw) * 3 + 2]; n++ }
+                              if (cy < gh - 1 && inside[c + gw]) { a0 += d[(c + gw) * 3]; a1 += d[(c + gw) * 3 + 1]; a2 += d[(c + gw) * 3 + 2]; n++ }
+                              if (n > 0) { d[c * 3] = a0 / n; d[c * 3 + 1] = a1 / n; d[c * 3 + 2] = a2 / n }
+                          }
+                      }
+                  }
+                  // tone weight: 0 at the seam, fading to 1 deeper inside
+                  val wt = FloatArray(g)
+                  if (tone > 0f) {
+                      val dist = IntArray(g) { if (inside[it]) -1 else 0 }
+                      val q = IntArray(g)
+                      var qh = 0
+                      var qt = 0
+                      for (c in 0 until g) if (!inside[c]) q[qt++] = c
+                      while (qh < qt) {
+                          val c = q[qh++]
+                          val cx = c % gw
+                          val cy = c / gw
+                          if (cx > 0 && dist[c - 1] == -1) { dist[c - 1] = dist[c] + 1; q[qt++] = c - 1 }
+                          if (cx < gw - 1 && dist[c + 1] == -1) { dist[c + 1] = dist[c] + 1; q[qt++] = c + 1 }
+                          if (cy > 0 && dist[c - gw] == -1) { dist[c - gw] = dist[c] + 1; q[qt++] = c - gw }
+                          if (cy < gh - 1 && dist[c + gw] == -1) { dist[c + gw] = dist[c] + 1; q[qt++] = c + gw }
+                      }
+                      var maxD = 1
+                      for (c in 0 until g) if (dist[c] > maxD) maxD = dist[c]
+                      val ramp = maxOf(2f, maxD * 0.6f)
+                      for (c in 0 until g) if (inside[c]) {
+                          val t = (maxOf(0, dist[c] - 1) / ramp).coerceIn(0f, 1f)
+                          wt[c] = t * t * (3f - 2f * t)
+                      }
+                  }
+                  val o = FloatArray(4)
+                  fun samp(x: Int, y: Int) {
+                      val fx = (x + 0.5f) / k - 0.5f
+                      val fy = (y + 0.5f) / k - 0.5f
+                      val x0 = floor(fx).toInt()
+                      val y0 = floor(fy).toInt()
+                      val ux = fx - x0
+                      val uy = fy - y0
+                      var tw = 0f
+                      var a0 = 0f
+                      var a1 = 0f
+                      var a2 = 0f
+                      var a3 = 0f
+                      for (j in 0..1) for (i in 0..1) {
+                          val cx = x0 + i
+                          val cy = y0 + j
+                          if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) continue
+                          val c = cy * gw + cx
+                          if (!inside[c]) continue
+                          val w = (if (i == 0) 1f - ux else ux) * (if (j == 0) 1f - uy else uy)
+                          tw += w
+                          a0 += d[c * 3] * w; a1 += d[c * 3 + 1] * w; a2 += d[c * 3 + 2] * w; a3 += wt[c] * w
+                      }
+                      if (tw < 1e-4f) {
+                          val c = minOf(gh - 1, y / k) * gw + minOf(gw - 1, x / k)
+                          o[0] = d[c * 3]; o[1] = d[c * 3 + 1]; o[2] = d[c * 3 + 2]; o[3] = wt[c]
+                      } else {
+                          o[0] = a0 / tw; o[1] = a1 / tw; o[2] = a2 / tw; o[3] = a3 / tw
+                      }
+                  }
+                  if (doMatch) {
+                      for (y in 0 until ch) for (x in 0 until cw) {
+                          val i = y * cw + x
+                          if (mg[i] == 0.toByte()) continue
+                          samp(x, y)
+                          val p = full[i]
+                          val r = (((p shr 16) and 255) + o[0] * match).toInt().coerceIn(0, 255)
+                          val gg = (((p shr 8) and 255) + o[1] * match).toInt().coerceIn(0, 255)
+                          val bb = ((p and 255) + o[2] * match).toInt().coerceIn(0, 255)
+                          full[i] = (255 shl 24) or (r shl 16) or (gg shl 8) or bb
+                      }
+                  }
+                  if (tone > 0f) {
+                      val ringW = maxOf(b, minOf(24, maxOf(cw, ch) / 16))
+                      val ring = dilate(mg, cw, ch, ringW)
+                      var rs0 = 0.0
+                      var rs1 = 0.0
+                      var rs2 = 0.0
+                      var rn = 0
+                      var gs0 = 0.0
+                      var gs1 = 0.0
+                      var gs2 = 0.0
+                      var gc = 0
+                      for (i in 0 until cw * ch) {
+                          if (mg[i] != 0.toByte()) {
+                              val p = full[i]
+                              gs0 += (p shr 16) and 255; gs1 += (p shr 8) and 255; gs2 += p and 255
+                              gc++
+                          } else if (ring[i] != 0.toByte()) {
+                              val p = px[i]
+                              rs0 += (p shr 16) and 255; rs1 += (p shr 8) and 255; rs2 += p and 255
+                              rn++
+                          }
+                      }
+                      if (rn > 0 && gc > 0) {
+                          val dm0 = (rs0 / rn - gs0 / gc).toFloat()
+                          val dm1 = (rs1 / rn - gs1 / gc).toFloat()
+                          val dm2 = (rs2 / rn - gs2 / gc).toFloat()
+                          for (y in 0 until ch) for (x in 0 until cw) {
+                              val i = y * cw + x
+                              if (mg[i] == 0.toByte()) continue
+                              samp(x, y)
+                              val s = tone * o[3]
+                              val p = full[i]
+                              val r = (((p shr 16) and 255) + dm0 * s).toInt().coerceIn(0, 255)
+                              val gg = (((p shr 8) and 255) + dm1 * s).toInt().coerceIn(0, 255)
+                              val bb = ((p and 255) + dm2 * s).toInt().coerceIn(0, 255)
+                              full[i] = (255 shl 24) or (r shl 16) or (gg shl 8) or bb
+                          }
+                      }
+                  }
+              }
+
               private fun erode(m: ByteArray, w: Int, h: Int, r: Int): ByteArray {
                   val inv = ByteArray(w * h) { if (m[it] != 0.toByte()) 0 else 1 }
                   val d = dilate(inv, w, h, r)
@@ -302,7 +487,7 @@ jobs:
 
               /** mask: one byte per pixel (w*h), > 127 means "remove this". Edits bmp in place and returns patches via out. */
               fun fill(
-                  bmp: Bitmap, mask: ByteArray, grow: Int, out: MutableList<Patch>,
+                  bmp: Bitmap, mask: ByteArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>,
                   cancel: () -> Boolean, progress: (String) -> Unit
               ) {
                   val W = bmp.width
@@ -348,11 +533,11 @@ jobs:
                   for ((bi, bx) in boxes.withIndex()) {
                       if (cancel()) break
                       progress("Filling area ${bi + 1}/${boxes.size}...")
-                      fillBox(bmp, mask, bx, grow, out)
+                      fillBox(bmp, mask, bx, grow, match, tone, out)
                   }
               }
 
-              private fun fillBox(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow: Int, out: MutableList<Patch>) {
+              private fun fillBox(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>) {
                   val W = bmp.width
                   val H = bmp.height
                   val bw = bx[2] - bx[0]
@@ -425,6 +610,7 @@ jobs:
                       op[y * rw + x] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
                   }
                   val full = resize(op, rw, rh, cw, ch)
+                  colorFix(px, full, mg, cw, ch, match, tone)
                   val nw = px.copyOf()
                   for (i in 0 until cw * ch) {
                       if (mg[i] != 0.toByte()) nw[i] = full[i]
@@ -833,6 +1019,7 @@ jobs:
           import android.graphics.Color
           import android.graphics.Matrix
           import android.graphics.Paint
+          import android.graphics.RectF
           import android.graphics.Path
           import android.graphics.PorterDuff
           import android.graphics.PorterDuffXfermode
@@ -861,7 +1048,10 @@ jobs:
           const val K_EDIT = 2
           const val K_CLEAR = 3
 
-          class Stroke(val path: Path, val width: Float, val erase: Boolean)
+          class Stroke(var path: Path, var width: Float, val erase: Boolean) {
+              var region: Bitmap? = null
+              var dst: RectF? = null
+          }
 
           class Action(val kind: Int, val stroke: Stroke?, val patches: List<Patch>, val cleared: List<Stroke>) {
               var bytes = 0L
@@ -911,6 +1101,21 @@ jobs:
               private var growPrev = Int.MIN_VALUE
               private var previewMask: Bitmap? = null
               private var layerRot = 0f
+
+              // magic wand
+              var wandOn = false
+              var wandColor = true
+              var wandSpread = 0.3f
+              private var wandStroke: Stroke? = null
+              private var wsx = 0f
+              private var wsy = 0f
+              private var wPx: IntArray? = null
+              private var wsw = 1
+              private var wsh = 1
+              private var wVis = ByteArray(0)
+              private var wQueue = IntArray(0)
+              private var downX = 0f
+              private var downY = 0f
 
               val hasImage: Boolean get() = bmp != null
               val hasLayer: Boolean get() = layerPx != null
@@ -988,6 +1193,7 @@ jobs:
                   color = Color.WHITE
               }
               private val clearMode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+              private val regionPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
               private val sd = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                   override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -1029,6 +1235,8 @@ jobs:
                   strokes.clear()
                   actions.clear()
                   cur = null
+                  wandStroke = null
+                  wPx = null
                   session = null
                   peeking = false
                   srcSet = false
@@ -1117,6 +1325,7 @@ jobs:
               }
 
               private fun startStroke(x: Float, y: Float) {
+                  wandStroke = null
                   tx = x; ty = y
                   val p = toImg(x, y)
                   val path = Path()
@@ -1160,6 +1369,9 @@ jobs:
               private fun replay() {
                   mask?.eraseColor(0)
                   for (s in strokes) {
+                      val rg = s.region
+                      val rd = s.dst
+                      if (rg != null && rd != null) { maskCanvas?.drawBitmap(rg, null, rd, regionPaint); continue }
                       setPaint(s)
                       maskCanvas?.drawPath(s.path, strokePaint)
                   }
@@ -1174,6 +1386,128 @@ jobs:
                       total -= actions[0].bytes
                       actions.removeAt(0)
                   }
+              }
+
+              // ---------- magic wand ----------
+              private fun wandTap(ix: Float, iy: Float) {
+                  val b = bmp ?: return
+                  if (ix < 0f || iy < 0f || ix >= b.width || iy >= b.height) return
+                  wsx = ix
+                  wsy = iy
+                  val f = min(1f, 1024f / max(b.width, b.height))
+                  val sw = max(1, Math.round(b.width * f))
+                  val sh = max(1, Math.round(b.height * f))
+                  val small = if (f < 1f) Bitmap.createScaledBitmap(b, sw, sh, true) else b
+                  val px = IntArray(sw * sh)
+                  small.getPixels(px, 0, sw, 0, 0, sw, sh)
+                  if (small !== b) small.recycle()
+                  wPx = px
+                  wsw = sw
+                  wsh = sh
+                  val s = Stroke(Path(), 0f, false)
+                  applyWand(s)
+                  wandStroke = s
+                  strokes.add(s)
+                  actions.add(Action(K_STROKE, s, emptyList(), emptyList()))
+                  trim()
+                  replay()
+                  onChange?.invoke()
+              }
+
+              private fun applyWand(s: Stroke) {
+                  val b = bmp ?: return
+                  if (!wandColor) {
+                      val rad = 4f + wandSpread * wandSpread * 0.35f * max(b.width, b.height)
+                      val p = Path()
+                      p.moveTo(wsx, wsy)
+                      p.lineTo(wsx + 0.01f, wsy)
+                      s.region = null
+                      s.dst = null
+                      s.path = p
+                      s.width = rad * 2f
+                      return
+                  }
+                  val px = wPx ?: return
+                  val sw = wsw
+                  val sh = wsh
+                  val sx = (wsx * sw / b.width).toInt().coerceIn(0, sw - 1)
+                  val sy = (wsy * sh / b.height).toInt().coerceIn(0, sh - 1)
+                  var sr = 0
+                  var sg = 0
+                  var sb = 0
+                  var n = 0
+                  for (yy in max(0, sy - 1)..min(sh - 1, sy + 1)) for (xx in max(0, sx - 1)..min(sw - 1, sx + 1)) {
+                      val p = px[yy * sw + xx]
+                      sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255; n++
+                  }
+                  sr /= n; sg /= n; sb /= n
+                  val thr = 6f + wandSpread * 250f
+                  val thr2 = (thr * thr).toInt()
+                  if (wVis.size != sw * sh) { wVis = ByteArray(sw * sh); wQueue = IntArray(sw * sh) } else java.util.Arrays.fill(wVis, 0.toByte())
+                  val q = wQueue
+                  var qh = 0
+                  var qt = 0
+                  var minX = sx
+                  var maxX = sx
+                  var minY = sy
+                  var maxY = sy
+                  q[qt++] = sy * sw + sx
+                  wVis[sy * sw + sx] = 1
+                  while (qh < qt) {
+                      val c = q[qh++]
+                      val cx = c % sw
+                      val cy = c / sw
+                      if (cx < minX) minX = cx
+                      if (cx > maxX) maxX = cx
+                      if (cy < minY) minY = cy
+                      if (cy > maxY) maxY = cy
+                      for (dir in 0..3) {
+                          val nx = cx + (if (dir == 0) -1 else if (dir == 1) 1 else 0)
+                          val ny = cy + (if (dir == 2) -1 else if (dir == 3) 1 else 0)
+                          if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue
+                          val ni = ny * sw + nx
+                          if (wVis[ni] != 0.toByte()) continue
+                          val p = px[ni]
+                          val dr = ((p shr 16) and 255) - sr
+                          val dg = ((p shr 8) and 255) - sg
+                          val db = (p and 255) - sb
+                          if (dr * dr + dg * dg + db * db <= thr2) {
+                              wVis[ni] = 1
+                              q[qt++] = ni
+                          }
+                      }
+                  }
+                  val bw = maxX - minX + 1
+                  val bh = maxY - minY + 1
+                  val arr = IntArray(bw * bh)
+                  for (yy in 0 until bh) for (xx in 0 until bw) {
+                      if (wVis[(minY + yy) * sw + (minX + xx)] != 0.toByte()) arr[yy * bw + xx] = -1
+                  }
+                  s.region?.recycle()
+                  s.region = Bitmap.createBitmap(arr, bw, bh, Bitmap.Config.ARGB_8888)
+                  s.dst = RectF(
+                      minX * b.width / sw.toFloat(), minY * b.height / sh.toFloat(),
+                      (maxX + 1) * b.width / sw.toFloat(), (maxY + 1) * b.height / sh.toFloat()
+                  )
+                  s.path = Path()
+                  s.width = 0f
+              }
+
+              private fun refreshWand() {
+                  val s = wandStroke ?: return
+                  if (!strokes.contains(s)) return
+                  applyWand(s)
+                  replay()
+              }
+
+              fun setWandSpread(v: Float) {
+                  wandSpread = v
+                  refreshWand()
+              }
+
+              fun setWandColorMode(c: Boolean) {
+                  wandColor = c
+                  refreshWand()
               }
 
               // ---------- pixel strokes (Restore, Clone, Patch paint, Draw) ----------
@@ -1339,7 +1673,9 @@ jobs:
                       MotionEvent.ACTION_DOWN -> {
                           if (pickSource || pickColor) { doPick(e.x, e.y); gm = 0; return true }
                           if (lockedFn()) { gm = 0; return true }
-                          gm = if (mode == M_MARK) { startStroke(e.x, e.y); 1 } else if (startPixel(e.x, e.y)) 2 else 0
+                          gm = if (mode == M_MARK) {
+                              if (wandOn) { downX = e.x; downY = e.y; 4 } else { startStroke(e.x, e.y); 1 }
+                          } else if (startPixel(e.x, e.y)) 2 else 0
                       }
                       MotionEvent.ACTION_POINTER_DOWN -> {
                           cancelCurrent()
@@ -1349,6 +1685,7 @@ jobs:
                       MotionEvent.ACTION_MOVE -> {
                           if (gm == 1 && e.pointerCount == 1) moveStroke(e.x, e.y)
                           else if (gm == 2 && e.pointerCount == 1) movePixel(e.x, e.y)
+                          else if (gm == 4 && hypot(e.x - downX, e.y - downY) > 20f * dens) gm = 0
                           else if (gm == 3 && e.pointerCount >= 2) {
                               val ox = fx
                               val oy = fy
@@ -1360,6 +1697,7 @@ jobs:
                       MotionEvent.ACTION_POINTER_UP -> focusAll(e, e.actionIndex)
                       MotionEvent.ACTION_UP -> {
                           if (gm == 1) endStroke() else if (gm == 2) endPixel()
+                          else if (gm == 4) { val p = toImg(downX, downY); wandTap(p[0], p[1]) }
                           gm = 0
                           invalidate()
                       }
@@ -1605,6 +1943,9 @@ jobs:
                   pm.eraseColor(0)
                   val cv = Canvas(pm)
                   for (s in strokes) {
+                      val rg = s.region
+                      val rd = s.dst
+                      if (rg != null && rd != null) { cv.drawBitmap(rg, null, rd, regionPaint); continue }
                       val w = if (s.erase) s.width - 2f * g else s.width + 2f * g
                       if (w < 0.5f) continue
                       strokePaint.strokeWidth = w
@@ -1627,6 +1968,7 @@ jobs:
               }
 
               fun applyFill(p: List<Patch>) {
+                  wandStroke = null
                   actions.add(Action(K_FILL, null, p, ArrayList(strokes)))
                   strokes.clear()
                   mask?.eraseColor(0)
@@ -1637,6 +1979,7 @@ jobs:
 
               fun clearMask() {
                   if (strokes.isEmpty()) return
+                  wandStroke = null
                   actions.add(Action(K_CLEAR, null, emptyList(), ArrayList(strokes)))
                   strokes.clear()
                   mask?.eraseColor(0)
@@ -1650,7 +1993,7 @@ jobs:
                   val a = actions.removeAt(actions.size - 1)
                   val b = bmp
                   when (a.kind) {
-                      K_STROKE -> { val s = a.stroke; if (s != null) strokes.remove(s) }
+                      K_STROKE -> { val s = a.stroke; if (s != null) { strokes.remove(s); if (s === wandStroke) wandStroke = null } }
                       K_FILL -> {
                           if (b != null) for (i in a.patches.indices.reversed()) {
                               val p = a.patches[i]
@@ -1826,6 +2169,11 @@ jobs:
               private var soft by mutableFloatStateOf(0.5f)
               private var flow by mutableFloatStateOf(0.6f)
               private var eraser by mutableStateOf(false)
+              private var wandOn by mutableStateOf(false)
+              private var wandColor by mutableStateOf(true)
+              private var wandSpread by mutableFloatStateOf(0.3f)
+              private var matchFill by mutableFloatStateOf(1f)
+              private var toneFill by mutableFloatStateOf(0.6f)
               private var drawColor by mutableIntStateOf(0xFFFF3030.toInt())
               private var lineMode by mutableStateOf(false)
               private var aligned by mutableStateOf(true)
@@ -1901,6 +2249,7 @@ jobs:
                   view.soft = soft
                   view.flow = flow
                   view.erase = eraser
+                  view.wandOn = wandOn
                   view.opacity = opac
                   view.drawColor = drawColor
                   view.lineMode = lineMode
@@ -1998,26 +2347,46 @@ jobs:
               @Composable
               private fun MarkRows() {
                   Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                      Btn("Brush", on = !eraser) { eraser = false; push() }
-                      Btn("Eraser", on = eraser) { eraser = true; push() }
+                      Btn("Brush", on = !eraser && !wandOn) { eraser = false; wandOn = false; push() }
+                      Btn("Eraser", on = eraser) { eraser = true; wandOn = false; push() }
+                      Btn("Wand", on = wandOn) {
+                          wandOn = true
+                          eraser = false
+                          push()
+                          status = "Wand: tap an area, then drag Spread to grow or shrink it"
+                      }
                       Btn("Clear", enabled = !busy) { view.clearMask() }
                       Box(
-                          Modifier.weight(0.7f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(Color(maskColor))
+                          Modifier.weight(0.6f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(Color(maskColor))
                               .border(2.dp, Color.White, RoundedCornerShape(10.dp)).clickable { colorForMask = true; showColor = true },
                           contentAlignment = Alignment.Center
                       ) {}
-                      Btn("Auto", on = autoFill, w = 0.9f) {
-                          autoFill = !autoFill
-                          status = if (autoFill) "Auto fill ON: Fill runs when you lift your finger" else "Auto fill off"
-                      }
-                      Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.2f) { fillClick() }
                   }
-                  SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                      if (wandOn) {
+                          Btn("Color", on = wandColor) { wandColor = true; view.setWandColorMode(true) }
+                          Btn("Distance", on = !wandColor) { wandColor = false; view.setWandColorMode(false) }
+                      }
+                      Btn("Auto", on = autoFill) {
+                          autoFill = !autoFill
+                          status = if (autoFill) "Auto fill ON: brush strokes fill when you lift your finger (Wand never auto-fills)" else "Auto fill off"
+                      }
+                      Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.4f) { fillClick() }
+                  }
+                  if (wandOn) {
+                      SliderRow("Spread", wandSpread, 0f..1f, (wandSpread * 100).roundToInt().toString() + "%") {
+                          wandSpread = it
+                          view.setWandSpread(it)
+                      }
+                  } else {
+                      SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  }
                   SliderRow("Grow", grow, -12f..24f, grow.roundToInt().toString(), fin = { view.setGrowPreview(null) }) {
                       grow = it
                       view.setGrowPreview(it.roundToInt())
                   }
-                  SliderRow("Opacity", opac, 0.1f..1f, (opac * 100).roundToInt().toString() + "%") { opac = it; push() }
+                  SliderRow("Match", matchFill, 0f..1f, (matchFill * 100).roundToInt().toString() + "%") { matchFill = it }
+                  SliderRow("Tone", toneFill, 0f..1f, (toneFill * 100).roundToInt().toString() + "%") { toneFill = it }
               }
 
               @Composable
@@ -2133,6 +2502,7 @@ jobs:
                       text = {
                           Column {
                               Box(Modifier.fillMaxWidth().height(36.dp).background(Color(if (forMask) maskColor else drawColor)))
+                              if (forMask) SliderRow("Opacity", opac, 0.1f..1f, (opac * 100).roundToInt().toString() + "%") { opac = it; push() }
                               SliderRow("Hue", h, 0f..360f, h.roundToInt().toString()) { h = it; upd() }
                               SliderRow("Sat", s, 0f..1f, (s * 100).roundToInt().toString() + "%") { s = it; upd() }
                               SliderRow("Bright", v, 0f..1f, (v * 100).roundToInt().toString() + "%") { v = it; upd() }
@@ -2341,6 +2711,8 @@ jobs:
                   val f = File(modelDir, name)
                   if (name.isEmpty() || !f.exists()) { status = "Import a model first"; showModels = true; return }
                   val g = grow.roundToInt()
+                  val mt = matchFill
+                  val tn = toneFill
                   busy = true
                   cancelFlag = false
                   status = "Preparing..."
@@ -2364,7 +2736,7 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mb!!, g, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          lama!!.fill(view.bmp!!, mb!!, g, mt, tn, patches, { cancelFlag }) { s -> ui.post { status = s } }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
@@ -2493,7 +2865,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill4.yml bundle/ || true
+          cp .github/workflows/GreyFill5.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
