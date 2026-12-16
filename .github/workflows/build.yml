@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill3.yml'
+      - '.github/workflows/GreyFill4.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill3.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill4.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -263,6 +263,12 @@ jobs:
                   return u
               }
 
+              private fun erode(m: ByteArray, w: Int, h: Int, r: Int): ByteArray {
+                  val inv = ByteArray(w * h) { if (m[it] != 0.toByte()) 0 else 1 }
+                  val d = dilate(inv, w, h, r)
+                  return ByteArray(w * h) { if (d[it] != 0.toByte()) 0 else 1 }
+              }
+
               private fun resize(px: IntArray, w: Int, h: Int, nw: Int, nh: Int): IntArray {
                   if (w == nw && h == nh) return px
                   var cur = px
@@ -351,7 +357,7 @@ jobs:
                   val H = bmp.height
                   val bw = bx[2] - bx[0]
                   val bh = bx[3] - bx[1]
-                  val target = maxOf(size, 2 * maxOf(bw, bh) + 2 * grow)
+                  val target = maxOf(size, 2 * maxOf(bw, bh) + 2 * maxOf(0, grow))
                   val cw = minOf(W, target)
                   val ch = minOf(H, target)
                   val x0 = ((bx[0] + bx[2]) / 2 - cw / 2).coerceIn(0, W - cw)
@@ -364,7 +370,10 @@ jobs:
                       }
                   }
                   if (!any) return
-                  val mg = dilate(m, cw, ch, grow)
+                  val mg = if (grow >= 0) dilate(m, cw, ch, grow) else erode(m, cw, ch, -grow)
+                  var anyMg = false
+                  for (v in mg) if (v != 0.toByte()) { anyMg = true; break }
+                  if (!anyMg) return
                   val d1 = dilate(mg, cw, ch, 1)
 
                   val px = IntArray(cw * ch)
@@ -431,6 +440,7 @@ jobs:
 
           import android.graphics.Bitmap
           import android.graphics.Matrix
+          import kotlin.math.abs
           import kotlin.math.ceil
           import kotlin.math.floor
           import kotlin.math.max
@@ -610,6 +620,114 @@ jobs:
               }
           }
 
+          private fun boxBlur(a: FloatArray, w: Int, h: Int, r: Int) {
+              val t = FloatArray(max(w, h) + 1)
+              val tmp = FloatArray(w * h)
+              for (y in 0 until h) {
+                  for (x in 0 until w) t[x + 1] = t[x] + a[y * w + x]
+                  for (x in 0 until w) tmp[y * w + x] = t[min(w - 1, x + r) + 1] - t[max(0, x - r)]
+              }
+              for (x in 0 until w) {
+                  for (y in 0 until h) t[y + 1] = t[y] + tmp[y * w + x]
+                  for (y in 0 until h) a[y * w + x] = t[min(h - 1, y + r) + 1] - t[max(0, y - r)]
+              }
+          }
+
+          private fun gridAt(a: FloatArray, gw: Int, gh: Int, fx: Float, fy: Float): Float {
+              val x = fx.coerceIn(0f, gw - 1f)
+              val y = fy.coerceIn(0f, gh - 1f)
+              val x0 = floor(x).toInt()
+              val y0 = floor(y).toInt()
+              val x1 = min(gw - 1, x0 + 1)
+              val y1 = min(gh - 1, y0 + 1)
+              val ux = x - x0
+              val uy = y - y0
+              val top = a[y0 * gw + x0] * (1 - ux) + a[y0 * gw + x1] * ux
+              val bot = a[y1 * gw + x0] * (1 - ux) + a[y1 * gw + x1] * ux
+              return top * (1 - uy) + bot * uy
+          }
+
+          /**
+           * Heal: pixels that differ from the "before" snapshot (the last fill/place) get their local color shifted
+           * toward the colors of the untouched pixels around them. Detail is kept, only the color cast moves.
+           */
+          class HealSrc(private val bmp: Bitmap, private val before: Bitmap, private val pad: Int) : Src {
+              private var cur = IntArray(0)
+              private var changed = BooleanArray(0)
+              private var rx = 0
+              private var ry = 0
+              private var rw = 0
+              private var rh = 0
+              private var k = 1
+              private var gw = 1
+              private var gh = 1
+              private var dr = FloatArray(1)
+              private var dg = FloatArray(1)
+              private var db = FloatArray(1)
+
+              override fun prepare(x0: Int, y0: Int, w: Int, h: Int) {
+                  rx = max(0, x0 - pad)
+                  ry = max(0, y0 - pad)
+                  val ex = min(bmp.width, x0 + w + pad)
+                  val ey = min(bmp.height, y0 + h + pad)
+                  rw = ex - rx
+                  rh = ey - ry
+                  val n = rw * rh
+                  if (cur.size < n) { cur = IntArray(n); changed = BooleanArray(n) }
+                  val bef = IntArray(n)
+                  bmp.getPixels(cur, 0, rw, rx, ry, rw, rh)
+                  before.getPixels(bef, 0, rw, rx, ry, rw, rh)
+                  k = max(1, (max(rw, rh) + 47) / 48)
+                  gw = (rw + k - 1) / k
+                  gh = (rh + k - 1) / k
+                  val g = gw * gh
+                  val kr = FloatArray(g); val kg = FloatArray(g); val kb = FloatArray(g); val kn = FloatArray(g)
+                  val cr = FloatArray(g); val cg = FloatArray(g); val cb = FloatArray(g); val cn = FloatArray(g)
+                  for (y in 0 until rh) {
+                      val row = (y / k) * gw
+                      for (x in 0 until rw) {
+                          val i = y * rw + x
+                          val p = cur[i]
+                          val q = bef[i]
+                          val pr = (p shr 16) and 255
+                          val pg = (p shr 8) and 255
+                          val pb = p and 255
+                          val d = max(abs(pr - ((q shr 16) and 255)), max(abs(pg - ((q shr 8) and 255)), abs(pb - (q and 255))))
+                          val c = row + x / k
+                          if (d > 6) {
+                              changed[i] = true
+                              cr[c] += pr.toFloat(); cg[c] += pg.toFloat(); cb[c] += pb.toFloat(); cn[c] += 1f
+                          } else {
+                              changed[i] = false
+                              kr[c] += pr.toFloat(); kg[c] += pg.toFloat(); kb[c] += pb.toFloat(); kn[c] += 1f
+                          }
+                      }
+                  }
+                  val rad = max(2, pad / k / 2 + 1)
+                  for (a in arrayOf(kr, kg, kb, kn, cr, cg, cb, cn)) boxBlur(a, gw, gh, rad)
+                  dr = FloatArray(g); dg = FloatArray(g); db = FloatArray(g)
+                  for (c in 0 until g) {
+                      if (kn[c] > 0.5f && cn[c] > 0.5f) {
+                          dr[c] = kr[c] / kn[c] - cr[c] / cn[c]
+                          dg[c] = kg[c] / kn[c] - cg[c] / cn[c]
+                          db[c] = kb[c] / kn[c] - cb[c] / cn[c]
+                      }
+                  }
+              }
+
+              override fun at(x: Int, y: Int): Int {
+                  val i = (y - ry) * rw + (x - rx)
+                  if (i < 0 || i >= rw * rh || !changed[i]) return 0
+                  val fx = (x - rx + 0.5f) / k - 0.5f
+                  val fy = (y - ry + 0.5f) / k - 0.5f
+                  val p = cur[i]
+                  val r = (((p shr 16) and 255) + gridAt(dr, gw, gh, fx, fy)).toInt().coerceIn(0, 255)
+                  val g = (((p shr 8) and 255) + gridAt(dg, gw, gh, fx, fy)).toInt().coerceIn(0, 255)
+                  val b = ((p and 255) + gridAt(db, gw, gh, fx, fy)).toInt().coerceIn(0, 255)
+                  return (255 shl 24) or (r shl 16) or (g shl 8) or b
+              }
+          }
+
           object Engine {
               fun blend(cur: Int, s: Int, a: Float): Int {
                   val ca = cur ushr 24
@@ -736,6 +854,7 @@ jobs:
           const val M_CLONE = 2
           const val M_PATCH = 3
           const val M_DRAW = 4
+          const val M_HEAL = 5
 
           const val K_STROKE = 0
           const val K_FILL = 1
@@ -787,6 +906,11 @@ jobs:
               var onMsg: ((String) -> Unit)? = null
               var onColor: ((Int) -> Unit)? = null
               var onPickDone: (() -> Unit)? = null
+              var maskColor = Color.rgb(255, 40, 40)
+              var onStrokeEnd: (() -> Unit)? = null
+              private var growPrev = Int.MIN_VALUE
+              private var previewMask: Bitmap? = null
+              private var layerRot = 0f
 
               val hasImage: Boolean get() = bmp != null
               val hasLayer: Boolean get() = layerPx != null
@@ -934,9 +1058,9 @@ jobs:
                   val b = bmp ?: return
                   bmpPaint.isFilterBitmap = scale() < 3f
                   c.drawBitmap(b, mat, bmpPaint)
-                  val mk = mask
+                  val mk = if (growPrev != Int.MIN_VALUE) (previewMask ?: mask) else mask
                   if (mk != null && !peeking) {
-                      tint.color = Color.argb((opacity * 255).toInt().coerceIn(0, 255), 255, 40, 40)
+                      tint.color = Color.argb((opacity * 255).toInt().coerceIn(0, 255), Color.red(maskColor), Color.green(maskColor), Color.blue(maskColor))
                       c.drawBitmap(mk, mat, tint)
                   }
                   val lb = layerBmp
@@ -945,7 +1069,7 @@ jobs:
                       if (lm != null) {
                           val m = Matrix(mat)
                           m.preConcat(lm)
-                          ghost.alpha = if (patchMove) 170 else 80
+                          ghost.alpha = (placeOpacity * 255).toInt().coerceIn(40, 255)
                           c.drawBitmap(lb, m, ghost)
                           if (patchMove) {
                               val q = quad.copyOf()
@@ -1024,6 +1148,7 @@ jobs:
                   actions.add(Action(K_STROKE, s, emptyList(), emptyList()))
                   trim()
                   onChange?.invoke()
+                  onStrokeEnd?.invoke()
               }
 
               private fun cancelStroke() {
@@ -1052,7 +1177,9 @@ jobs:
               }
 
               // ---------- pixel strokes (Restore, Clone, Patch paint, Draw) ----------
-              private fun radiusImg(): Float = min(300f, max(0.5f, brushDp * dens / 2f / scale()))
+              private fun radiusImg(): Float = min(if (mode == M_HEAL) 150f else 300f, max(0.5f, brushDp * dens / 2f / scale()))
+
+              private fun spacing(): Float = max(1f, radiusImg() * (if (mode == M_HEAL) 0.35f else 0.2f))
 
               private fun makeSource(ix: Float, iy: Float): Src? {
                   val b = bmp ?: return null
@@ -1077,11 +1204,14 @@ jobs:
                           return SelfSrc(b, cAx, cAy, cBx, cBy, c * k * f, -s * k, s * k * f, c * k)
                       }
                       M_PATCH -> {
-                          val px = layerPx
-                          if (px == null) { onMsg?.invoke("Load an image first (Image button)"); return null }
-                          val hm = Engine.homog(quad, lw, lh, patchFlip)
-                          if (hm == null) { onMsg?.invoke("The layer is too distorted"); return null }
-                          return LayerSrc(px, lw, lh, hm, shiftR, shiftG, shiftB, feather)
+                          val bf = before
+                          if (bf == null) { onMsg?.invoke("Nothing to erase yet - Place a patch first"); return null }
+                          return BufSrc(bf)
+                      }
+                      M_HEAL -> {
+                          val bf = before
+                          if (bf == null) { onMsg?.invoke("Nothing to heal yet - run a Fill or Place first"); return null }
+                          return HealSrc(b, bf, max(16, (radiusImg() * 0.8f).toInt()))
                       }
                   }
                   return null
@@ -1122,7 +1252,7 @@ jobs:
                       return
                   }
                   val dist = hypot(p[0] - lx, p[1] - ly)
-                  val sp = max(1f, radiusImg() * 0.2f)
+                  val sp = spacing()
                   if (dist >= sp) {
                       val n = (dist / sp).toInt()
                       val steps = min(n, 60)
@@ -1136,7 +1266,7 @@ jobs:
 
               private fun stampLine(ax: Float, ay: Float, bx: Float, by: Float) {
                   val d = hypot(bx - ax, by - ay)
-                  val sp = max(1f, radiusImg() * 0.2f)
+                  val sp = spacing()
                   val n = min(3000, max(1, (d / sp).toInt()))
                   for (i in 0..n) {
                       val t = i.toFloat() / n
@@ -1247,6 +1377,7 @@ jobs:
                   b.getPixels(px, 0, lw, 0, 0, lw, lh)
                   layerBmp = b
                   layerPx = px
+                  layerRot = 0f
                   val la = lw.toFloat() / lh
                   val tw = min(img.width * 0.6f, img.height * 0.6f * la)
                   val th = tw / la
@@ -1343,7 +1474,7 @@ jobs:
                               val cxs = (e.getX(0) + e.getX(1)) / 2f
                               val cys = (e.getY(0) + e.getY(1)) / 2f
                               val ci = toImg(cxs, cys)
-                              lg = if (lg == 1 || lg == 2 || inQuad(ci[0], ci[1])) 4 else 5
+                              lg = 5
                               lPrevDist = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
                               lPrevAng = atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0))
                               lPrevCx = cxs; lPrevCy = cys
@@ -1406,13 +1537,13 @@ jobs:
                   return true
               }
 
-              /** Paste the whole layer onto the photo (with the feather and opacity settings). */
-              fun placeLayer() {
-                  val b = bmp ?: return
+              /** Paste the layer onto the photo at the chosen opacity, then drop the layer. */
+              fun placeLayer(): Boolean {
+                  val b = bmp ?: return false
                   val px = layerPx
-                  if (px == null) { onMsg?.invoke("Load an image first (Image button)"); return }
+                  if (px == null) { onMsg?.invoke("Load an image first (Image button)"); return false }
                   val hm = Engine.homog(quad, lw, lh, patchFlip)
-                  if (hm == null) { onMsg?.invoke("The layer is too distorted"); return }
+                  if (hm == null) { onMsg?.invoke("The layer is too distorted"); return false }
                   var minX = 1e9f
                   var minY = 1e9f
                   var maxX = -1e9f
@@ -1425,14 +1556,62 @@ jobs:
                   val y0 = max(0, floor(minY).toInt())
                   val x1 = min(b.width, ceil(maxX).toInt())
                   val y1 = min(b.height, ceil(maxY).toInt())
-                  if (x1 <= x0 || y1 <= y0) { onMsg?.invoke("The layer is outside the photo"); return }
+                  if (x1 <= x0 || y1 <= y0) { onMsg?.invoke("The layer is outside the photo"); return false }
+                  snapshotBefore()
                   val t = Tiles(b)
-                  Engine.region(b, t, x0, y0, x1, y1, placeOpacity, LayerSrc(px, lw, lh, hm, shiftR, shiftG, shiftB, feather))
+                  Engine.region(b, t, x0, y0, x1, y1, placeOpacity, LayerSrc(px, lw, lh, hm, 0f, 0f, 0f, 0f))
                   if (!t.isEmpty()) {
                       actions.add(Action(K_EDIT, null, t.patches(), emptyList()))
                       trim()
                       onChange?.invoke()
                   }
+                  discardLayer()
+                  return true
+              }
+
+              fun setLayerRotation(deg: Float) {
+                  if (layerPx == null) return
+                  val d = Math.toRadians((deg - layerRot).toDouble()).toFloat()
+                  layerRot = deg
+                  var cx = 0f
+                  var cy = 0f
+                  for (i in 0..3) { cx += quad[2 * i] / 4f; cy += quad[2 * i + 1] / 4f }
+                  val cs = cos(d)
+                  val sn = sin(d)
+                  for (i in 0..3) {
+                      val vx = quad[2 * i] - cx
+                      val vy = quad[2 * i + 1] - cy
+                      quad[2 * i] = cx + vx * cs - vy * sn
+                      quad[2 * i + 1] = cy + vx * sn + vy * cs
+                  }
+                  invalidate()
+              }
+
+              /** Shows the mask as it would be after Grow (g > 0) or shrink (g < 0). null turns the preview off. */
+              fun setGrowPreview(g: Int?) {
+                  if (g == null) {
+                      growPrev = Int.MIN_VALUE
+                      previewMask = null
+                      invalidate()
+                      return
+                  }
+                  val m0 = mask ?: return
+                  var pm = previewMask
+                  if (pm == null || pm.width != m0.width || pm.height != m0.height) {
+                      pm = Bitmap.createBitmap(m0.width, m0.height, Bitmap.Config.ALPHA_8)
+                      previewMask = pm
+                  }
+                  growPrev = g
+                  pm.eraseColor(0)
+                  val cv = Canvas(pm)
+                  for (s in strokes) {
+                      val w = if (s.erase) s.width - 2f * g else s.width + 2f * g
+                      if (w < 0.5f) continue
+                      strokePaint.strokeWidth = w
+                      strokePaint.xfermode = if (s.erase) clearMode else null
+                      cv.drawPath(s.path, strokePaint)
+                  }
+                  strokePaint.xfermode = null
                   invalidate()
               }
 
@@ -1595,7 +1774,7 @@ jobs:
           private val cText = Color(0xFFCCCCCC)
 
           @Composable
-          private fun RowScope.Btn(t: String, enabled: Boolean = true, on: Boolean = false, w: Float = 1f, onClick: () -> Unit) {
+          private fun RowScope.Btn(t: String, enabled: Boolean = true, on: Boolean = false, w: Float = 1f, fs: Int = 12, onClick: () -> Unit) {
               Button(
                   onClick = onClick, enabled = enabled,
                   modifier = Modifier.weight(w).height(42.dp),
@@ -1607,15 +1786,15 @@ jobs:
                       disabledContainerColor = Color(0xFF242424),
                       disabledContentColor = Color(0xFF777777)
                   )
-              ) { Text(t, fontSize = 12.sp, maxLines = 1) }
+              ) { Text(t, fontSize = fs.sp, maxLines = 1) }
           }
 
           @Composable
-          private fun SliderRow(label: String, v: Float, range: ClosedFloatingPointRange<Float>, show: String, cb: (Float) -> Unit) {
+          private fun SliderRow(label: String, v: Float, range: ClosedFloatingPointRange<Float>, show: String, fin: (() -> Unit)? = null, cb: (Float) -> Unit) {
               Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(32.dp)) {
                   Text(label, color = cText, fontSize = 12.sp, modifier = Modifier.width(56.dp))
                   Slider(
-                      value = v, onValueChange = cb, valueRange = range, modifier = Modifier.weight(1f),
+                      value = v, onValueChange = cb, onValueChangeFinished = fin, valueRange = range, modifier = Modifier.weight(1f),
                       colors = SliderDefaults.colors(
                           thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color(0xFF444444)
                       )
@@ -1658,8 +1837,10 @@ jobs:
               private var patchMove by mutableStateOf(true)
               private var patchFlip by mutableStateOf(false)
               private var layerOn by mutableStateOf(false)
-              private var matchAmt by mutableFloatStateOf(0f)
-              private var featherAmt by mutableFloatStateOf(0f)
+              private var maskColor by mutableIntStateOf(0xFFFF2828.toInt())
+              private var autoFill by mutableStateOf(false)
+              private var colorForMask by mutableStateOf(false)
+              private var layerRotUi by mutableFloatStateOf(0f)
               private var placeOp by mutableFloatStateOf(1f)
 
               @Volatile private var cancelFlag = false
@@ -1683,6 +1864,7 @@ jobs:
                   view.onMsg = { m -> ui.post { status = m } }
                   view.onColor = { c -> ui.post { drawColor = c } }
                   view.onPickDone = { ui.post { pickSrcOn = false; pickColOn = false } }
+                  view.onStrokeEnd = { ui.post { if (autoFill && mode == M_MARK && !busy && hasImg) fillClick() } }
                   push()
                   selModel = prefs.getString("sel", "") ?: ""
                   refreshModels()
@@ -1728,8 +1910,7 @@ jobs:
                   view.cloneRot = cloneRot
                   view.patchMove = patchMove
                   view.patchFlip = patchFlip
-                  view.matchAmt = matchAmt
-                  view.feather = featherAmt
+                  view.maskColor = maskColor
                   view.placeOpacity = placeOp
                   view.invalidate()
               }
@@ -1746,7 +1927,8 @@ jobs:
                       M_MARK -> "Mark: paint over what to remove, then Fill"
                       M_RESTORE -> "Restore: paint to bring back the look before the last Fill"
                       M_CLONE -> "Clone: tap Source, tap the spot to copy from, then paint"
-                      M_PATCH -> if (layerOn) "Patch: drag to move, pinch to scale/rotate, drag corners to warp" else "Patch: tap Image to load a second photo"
+                      M_HEAL -> "Heal: paint over off-colored areas of the last Fill/Place to blend their color into the surroundings"
+                      M_PATCH -> if (layerOn) "Patch: drag to move, drag corners to warp. Rotate and Opacity below, then Place" else "Patch: tap Image to load a photo. After Place, the brush erases parts of it"
                       else -> "Draw: pick a color (or Pick from the photo), then draw"
                   }
               }
@@ -1770,15 +1952,17 @@ jobs:
                   ) {
                       Text(status, color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp))
                       Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                          Btn("Mark", on = mode == M_MARK) { switchMode(M_MARK) }
-                          Btn("Restore", on = mode == M_RESTORE) { switchMode(M_RESTORE) }
-                          Btn("Clone", on = mode == M_CLONE) { switchMode(M_CLONE) }
-                          Btn("Patch", on = mode == M_PATCH) { switchMode(M_PATCH) }
-                          Btn("Draw", on = mode == M_DRAW) { switchMode(M_DRAW) }
+                          Btn("Mark", on = mode == M_MARK, fs = 11) { switchMode(M_MARK) }
+                          Btn("Restore", on = mode == M_RESTORE, fs = 11) { switchMode(M_RESTORE) }
+                          Btn("Heal", on = mode == M_HEAL, fs = 11) { switchMode(M_HEAL) }
+                          Btn("Clone", on = mode == M_CLONE, fs = 11) { switchMode(M_CLONE) }
+                          Btn("Patch", on = mode == M_PATCH, fs = 11) { switchMode(M_PATCH) }
+                          Btn("Draw", on = mode == M_DRAW, fs = 11) { switchMode(M_DRAW) }
                       }
                       when (mode) {
                           M_MARK -> MarkRows()
                           M_RESTORE -> RestoreRows()
+                          M_HEAL -> HealRows()
                           M_CLONE -> CloneRows()
                           M_PATCH -> PatchRows()
                           else -> DrawRows()
@@ -1817,20 +2001,43 @@ jobs:
                       Btn("Brush", on = !eraser) { eraser = false; push() }
                       Btn("Eraser", on = eraser) { eraser = true; push() }
                       Btn("Clear", enabled = !busy) { view.clearMask() }
-                      Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.6f) { fillClick() }
+                      Box(
+                          Modifier.weight(0.7f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(Color(maskColor))
+                              .border(2.dp, Color.White, RoundedCornerShape(10.dp)).clickable { colorForMask = true; showColor = true },
+                          contentAlignment = Alignment.Center
+                      ) {}
+                      Btn("Auto", on = autoFill, w = 0.9f) {
+                          autoFill = !autoFill
+                          status = if (autoFill) "Auto fill ON: Fill runs when you lift your finger" else "Auto fill off"
+                      }
+                      Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.2f) { fillClick() }
                   }
                   SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
-                  SliderRow("Grow", grow, 0f..24f, grow.roundToInt().toString()) { grow = it }
+                  SliderRow("Grow", grow, -12f..24f, grow.roundToInt().toString(), fin = { view.setGrowPreview(null) }) {
+                      grow = it
+                      view.setGrowPreview(it.roundToInt())
+                  }
                   SliderRow("Opacity", opac, 0.1f..1f, (opac * 100).roundToInt().toString() + "%") { opac = it; push() }
               }
 
               @Composable
               private fun RestoreRows() {
                   Text(
-                      "Paints back the pixels from before your last Fill. Lower Flow and raise Soft to blend gently.",
+                      "Brings back the look from before the last Fill or Place. Lower Flow and raise Soft to blend gently.",
                       color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp)
                   )
                   BrushSliders()
+              }
+
+              @Composable
+              private fun HealRows() {
+                  Text(
+                      "Shifts the color of the last Fill/Place toward its surroundings. Raise Strength a little at a time.",
+                      color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp)
+                  )
+                  SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                  SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
+                  SliderRow("Strength", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
               }
 
               @Composable
@@ -1856,28 +2063,33 @@ jobs:
               private fun PatchRows() {
                   Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                       Btn("Image", enabled = hasImg && !busy) { pickLayer.launch(arrayOf("image/*")) }
-                      Btn(if (patchMove) "Move" else "Paint", enabled = layerOn, on = layerOn) {
-                          patchMove = !patchMove
-                          push()
-                          status = if (patchMove) "Move: drag, pinch/twist, drag corners" else "Paint: brush in the layer's pixels"
+                      Btn("Flip", enabled = layerOn, on = patchFlip) { patchFlip = !patchFlip; push() }
+                      Btn("Place", enabled = layerOn && !busy) {
+                          if (view.placeLayer()) {
+                              layerOn = false
+                              patchFlip = false
+                              push()
+                              status = "Placed. Brush over the patch to erase parts of it (Opacity = strength)"
+                          }
                       }
-                      Btn("Flip", enabled = layerOn, on = patchFlip) { patchFlip = !patchFlip; push(); view.layerParamsChanged() }
-                      Btn("Place", enabled = layerOn && !busy) { view.placeLayer() }
-                      Btn("Done", enabled = layerOn) {
+                      Btn("Cancel", enabled = layerOn) {
                           view.discardLayer()
                           layerOn = false
-                          patchMove = true
+                          patchFlip = false
                           push()
                           status = "Layer removed"
                       }
-                      Btn("More", on = more) { more = !more }
                   }
-                  if (!more) BrushSliders() else {
-                      SliderRow("Match", matchAmt, 0f..1f, (matchAmt * 100).roundToInt().toString() + "%") {
-                          matchAmt = it; push(); view.layerParamsChanged()
+                  if (layerOn) {
+                      SliderRow("Rotate", layerRotUi, -180f..180f, layerRotUi.roundToInt().toString()) {
+                          layerRotUi = it
+                          view.setLayerRotation(it)
                       }
-                      SliderRow("Feather", featherAmt, 0f..200f, featherAmt.roundToInt().toString()) { featherAmt = it; push() }
                       SliderRow("Opacity", placeOp, 0.05f..1f, (placeOp * 100).roundToInt().toString() + "%") { placeOp = it; push() }
+                  } else {
+                      SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                      SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
+                      SliderRow("Opacity", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
                   }
               }
 
@@ -1886,7 +2098,7 @@ jobs:
                   Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                       Box(
                           Modifier.weight(1f).height(42.dp).clip(RoundedCornerShape(10.dp)).background(Color(drawColor))
-                              .border(2.dp, Color.White, RoundedCornerShape(10.dp)).clickable { showColor = true },
+                              .border(2.dp, Color.White, RoundedCornerShape(10.dp)).clickable { colorForMask = false; showColor = true },
                           contentAlignment = Alignment.Center
                       ) {}
                       Btn("Pick", on = pickColOn) {
@@ -1902,22 +2114,25 @@ jobs:
 
               @Composable
               private fun ColorDialog() {
-                  val hsv0 = remember { FloatArray(3).also { android.graphics.Color.colorToHSV(drawColor, it) } }
+                  val forMask = colorForMask
+                  val start = if (forMask) maskColor else drawColor
+                  val hsv0 = remember { FloatArray(3).also { android.graphics.Color.colorToHSV(start, it) } }
                   var h by remember { mutableFloatStateOf(hsv0[0]) }
                   var s by remember { mutableFloatStateOf(hsv0[1]) }
                   var v by remember { mutableFloatStateOf(hsv0[2]) }
                   fun upd() {
-                      drawColor = android.graphics.Color.HSVToColor(floatArrayOf(h, s, v))
+                      val c = android.graphics.Color.HSVToColor(floatArrayOf(h, s, v))
+                      if (forMask) maskColor = c else drawColor = c
                       push()
                   }
                   AlertDialog(
                       onDismissRequest = { showColor = false },
                       containerColor = cPanel,
                       confirmButton = { TextButton(onClick = { showColor = false }) { Text("OK", color = Color.White) } },
-                      title = { Text("Color", color = Color.White) },
+                      title = { Text(if (forMask) "Mark color" else "Color", color = Color.White) },
                       text = {
                           Column {
-                              Box(Modifier.fillMaxWidth().height(36.dp).background(Color(drawColor)))
+                              Box(Modifier.fillMaxWidth().height(36.dp).background(Color(if (forMask) maskColor else drawColor)))
                               SliderRow("Hue", h, 0f..360f, h.roundToInt().toString()) { h = it; upd() }
                               SliderRow("Sat", s, 0f..1f, (s * 100).roundToInt().toString() + "%") { s = it; upd() }
                               SliderRow("Bright", v, 0f..1f, (v * 100).roundToInt().toString() + "%") { v = it; upd() }
@@ -2102,6 +2317,9 @@ jobs:
                               view.loadLayer(b)
                               layerOn = true
                               patchMove = true
+                              layerRotUi = 0f
+                              patchFlip = false
+                              push()
                               busy = false
                               switchMode(M_PATCH)
                           }
@@ -2275,7 +2493,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill3.yml bundle/ || true
+          cp .github/workflows/GreyFill4.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
