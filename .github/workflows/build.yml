@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill2.yml'
+      - '.github/workflows/GreyFill3.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill2.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill3.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -1734,7 +1734,7 @@ jobs:
                   view.invalidate()
               }
 
-              private fun setMode(m: Int) {
+              private fun switchMode(m: Int) {
                   mode = m
                   more = false
                   view.pickSource = false
@@ -1770,11 +1770,11 @@ jobs:
                   ) {
                       Text(status, color = cText, fontSize = 12.sp, maxLines = 2, modifier = Modifier.height(30.dp))
                       Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                          Btn("Mark", on = mode == M_MARK) { setMode(M_MARK) }
-                          Btn("Restore", on = mode == M_RESTORE) { setMode(M_RESTORE) }
-                          Btn("Clone", on = mode == M_CLONE) { setMode(M_CLONE) }
-                          Btn("Patch", on = mode == M_PATCH) { setMode(M_PATCH) }
-                          Btn("Draw", on = mode == M_DRAW) { setMode(M_DRAW) }
+                          Btn("Mark", on = mode == M_MARK) { switchMode(M_MARK) }
+                          Btn("Restore", on = mode == M_RESTORE) { switchMode(M_RESTORE) }
+                          Btn("Clone", on = mode == M_CLONE) { switchMode(M_CLONE) }
+                          Btn("Patch", on = mode == M_PATCH) { switchMode(M_PATCH) }
+                          Btn("Draw", on = mode == M_DRAW) { switchMode(M_DRAW) }
                       }
                       when (mode) {
                           M_MARK -> MarkRows()
@@ -2103,7 +2103,7 @@ jobs:
                               layerOn = true
                               patchMove = true
                               busy = false
-                              setMode(M_PATCH)
+                              switchMode(M_PATCH)
                           }
                       } catch (t: Throwable) {
                           ui.post { busy = false; status = "Could not open layer: ${t.message ?: t.javaClass.simpleName}" }
@@ -2275,7 +2275,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill2.yml bundle/ || true
+          cp .github/workflows/GreyFill3.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
