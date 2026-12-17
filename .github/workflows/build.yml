@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill6.yml'
+      - '.github/workflows/GreyFill7.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill6.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill7.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -1414,66 +1414,131 @@ jobs:
                   onChange?.invoke()
               }
 
+              private var hp = LongArray(1024)
+              private var hn = 0
+              private var wDist = IntArray(0)
+
+              private fun hPush(v: Long) {
+                  if (hn == hp.size) hp = hp.copyOf(hn * 2)
+                  var i = hn++
+                  while (i > 0) {
+                      val p = (i - 1) shr 1
+                      if (hp[p] <= v) break
+                      hp[i] = hp[p]
+                      i = p
+                  }
+                  hp[i] = v
+              }
+
+              private fun hPop(): Long {
+                  val top = hp[0]
+                  hn--
+                  if (hn > 0) {
+                      val v = hp[hn]
+                      var i = 0
+                      while (true) {
+                          var c = 2 * i + 1
+                          if (c >= hn) break
+                          if (c + 1 < hn && hp[c + 1] < hp[c]) c++
+                          if (hp[c] >= v) break
+                          hp[i] = hp[c]
+                          i = c
+                      }
+                      hp[i] = v
+                  }
+                  return top
+              }
+
               private fun applyWand(s: Stroke) {
                   val b = bmp ?: return
-                  if (!wandColor) {
-                      val rad = 4f + wandSpread * wandSpread * 0.35f * max(b.width, b.height)
-                      val p = Path()
-                      p.moveTo(wsx, wsy)
-                      p.lineTo(wsx + 0.01f, wsy)
-                      s.region = null
-                      s.dst = null
-                      s.path = p
-                      s.width = rad * 2f
-                      return
-                  }
                   val px = wPx ?: return
                   val sw = wsw
                   val sh = wsh
                   val sx = (wsx * sw / b.width).toInt().coerceIn(0, sw - 1)
                   val sy = (wsy * sh / b.height).toInt().coerceIn(0, sh - 1)
-                  var sr = 0
-                  var sg = 0
-                  var sb = 0
-                  var n = 0
-                  for (yy in max(0, sy - 1)..min(sh - 1, sy + 1)) for (xx in max(0, sx - 1)..min(sw - 1, sx + 1)) {
-                      val p = px[yy * sw + xx]
-                      sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255; n++
-                  }
-                  sr /= n; sg /= n; sb /= n
-                  val thr = 6f + wandSpread * 250f
-                  val thr2 = (thr * thr).toInt()
                   if (wVis.size != sw * sh) { wVis = ByteArray(sw * sh); wQueue = IntArray(sw * sh) } else java.util.Arrays.fill(wVis, 0.toByte())
-                  val q = wQueue
-                  var qh = 0
-                  var qt = 0
                   var minX = sx
                   var maxX = sx
                   var minY = sy
                   var maxY = sy
-                  q[qt++] = sy * sw + sx
-                  wVis[sy * sw + sx] = 1
-                  while (qh < qt) {
-                      val c = q[qh++]
-                      val cx = c % sw
-                      val cy = c / sw
-                      if (cx < minX) minX = cx
-                      if (cx > maxX) maxX = cx
-                      if (cy < minY) minY = cy
-                      if (cy > maxY) maxY = cy
-                      for (dir in 0..3) {
-                          val nx = cx + (if (dir == 0) -1 else if (dir == 1) 1 else 0)
-                          val ny = cy + (if (dir == 2) -1 else if (dir == 3) 1 else 0)
-                          if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue
-                          val ni = ny * sw + nx
-                          if (wVis[ni] != 0.toByte()) continue
-                          val p = px[ni]
-                          val dr = ((p shr 16) and 255) - sr
-                          val dg = ((p shr 8) and 255) - sg
-                          val db = (p and 255) - sb
-                          if (dr * dr + dg * dg + db * db <= thr2) {
-                              wVis[ni] = 1
-                              q[qt++] = ni
+                  if (wandColor) {
+                      // Color: grow over connected pixels that look like the tapped spot
+                      var sr = 0
+                      var sg = 0
+                      var sb = 0
+                      var n = 0
+                      for (yy in max(0, sy - 1)..min(sh - 1, sy + 1)) for (xx in max(0, sx - 1)..min(sw - 1, sx + 1)) {
+                          val p = px[yy * sw + xx]
+                          sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255; n++
+                      }
+                      sr /= n; sg /= n; sb /= n
+                      val thr = 6f + wandSpread * 250f
+                      val thr2 = (thr * thr).toInt()
+                      val q = wQueue
+                      var qh = 0
+                      var qt = 0
+                      q[qt++] = sy * sw + sx
+                      wVis[sy * sw + sx] = 1
+                      while (qh < qt) {
+                          val c = q[qh++]
+                          val cx = c % sw
+                          val cy = c / sw
+                          if (cx < minX) minX = cx
+                          if (cx > maxX) maxX = cx
+                          if (cy < minY) minY = cy
+                          if (cy > maxY) maxY = cy
+                          for (dir in 0..3) {
+                              val nx = cx + (if (dir == 0) -1 else if (dir == 1) 1 else 0)
+                              val ny = cy + (if (dir == 2) -1 else if (dir == 3) 1 else 0)
+                              if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue
+                              val ni = ny * sw + nx
+                              if (wVis[ni] != 0.toByte()) continue
+                              val p = px[ni]
+                              val dr = ((p shr 16) and 255) - sr
+                              val dg = ((p shr 8) and 255) - sg
+                              val db = (p and 255) - sb
+                              if (dr * dr + dg * dg + db * db <= thr2) {
+                                  wVis[ni] = 1
+                                  q[qt++] = ni
+                              }
+                          }
+                      }
+                  } else {
+                      // Shape: spread outward from the tap, but strong edges slow it down, so it fills the shape first
+                      if (wDist.size != sw * sh) wDist = IntArray(sw * sh)
+                      java.util.Arrays.fill(wDist, Int.MAX_VALUE)
+                      val budget = (40f + wandSpread * wandSpread * 8f * 0.45f * max(sw, sh)).toInt()
+                      hn = 0
+                      val start = sy * sw + sx
+                      wDist[start] = 0
+                      hPush(start.toLong())
+                      while (hn > 0) {
+                          val e = hPop()
+                          val d = (e shr 32).toInt()
+                          val c = (e and 0xFFFFFFFFL).toInt()
+                          if (d > wDist[c]) continue
+                          wVis[c] = 1
+                          val cx = c % sw
+                          val cy = c / sw
+                          if (cx < minX) minX = cx
+                          if (cx > maxX) maxX = cx
+                          if (cy < minY) minY = cy
+                          if (cy > maxY) maxY = cy
+                          val pc = px[c]
+                          for (dir in 0..3) {
+                              val nx = cx + (if (dir == 0) -1 else if (dir == 1) 1 else 0)
+                              val ny = cy + (if (dir == 2) -1 else if (dir == 3) 1 else 0)
+                              if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue
+                              val ni = ny * sw + nx
+                              val pn = px[ni]
+                              val dr = Math.abs(((pc shr 16) and 255) - ((pn shr 16) and 255))
+                              val dg = Math.abs(((pc shr 8) and 255) - ((pn shr 8) and 255))
+                              val db = Math.abs((pc and 255) - (pn and 255))
+                              val nd = d + 8 + 3 * max(dr, max(dg, db))
+                              if (nd <= budget && nd < wDist[ni]) {
+                                  wDist[ni] = nd
+                                  hPush((nd.toLong() shl 32) or ni.toLong())
+                              }
                           }
                       }
                   }
@@ -2365,7 +2430,7 @@ jobs:
                   Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                       if (wandOn) {
                           Btn("Color", on = wandColor) { wandColor = true; view.setWandColorMode(true) }
-                          Btn("Distance", on = !wandColor) { wandColor = false; view.setWandColorMode(false) }
+                          Btn("Shape", on = !wandColor) { wandColor = false; view.setWandColorMode(false) }
                       }
                       Btn("Auto", on = autoFill) {
                           autoFill = !autoFill
@@ -2865,7 +2930,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill6.yml bundle/ || true
+          cp .github/workflows/GreyFill7.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
