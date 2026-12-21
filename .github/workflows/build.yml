@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill8.yml'
+      - '.github/workflows/GreyFill9.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill8.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill9.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -322,7 +322,150 @@ jobs:
                   }
               }
 
+              /** Runs the model on one native size x size window (no resizing). mw: non-zero = fill this pixel. Returns ARGB. */
+              private fun infer(px: IntArray, mw: ByteArray): IntArray {
+                  val n = size * size
+                  val r = FloatArray(n)
+                  val g = FloatArray(n)
+                  val b = FloatArray(n)
+                  val mk = FloatArray(n)
+                  for (i in 0 until n) {
+                      val p = px[i]
+                      r[i] = ((p shr 16) and 255) / 255f
+                      g[i] = ((p shr 8) and 255) / 255f
+                      b[i] = (p and 255) / 255f
+                      if (mw[i] != 0.toByte()) mk[i] = 1f
+                  }
+                  val ib = ByteBuffer.allocateDirect(3 * n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                  ib.put(r); ib.put(g); ib.put(b); ib.rewind()
+                  val mb = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                  mb.put(mk); mb.rewind()
+                  val sh = size.toLong()
+                  val res = FloatArray(3 * n)
+                  OnnxTensor.createTensor(env, ib, longArrayOf(1, 3, sh, sh)).use { ti ->
+                      OnnxTensor.createTensor(env, mb, longArrayOf(1, 1, sh, sh)).use { tm ->
+                          session.run(mapOf(imgName to ti, maskName to tm)).use { rs ->
+                              val fb = (rs[0] as OnnxTensor).floatBuffer
+                              fb.rewind()
+                              fb.get(res)
+                          }
+                      }
+                  }
+                  var mx = 0f
+                  for (v in res) if (v > mx) mx = v
+                  val k = if (mx <= 2f) 255f else 1f
+                  return IntArray(n) { i ->
+                      val rr = (res[i] * k + 0.5f).toInt().coerceIn(0, 255)
+                      val gg = (res[n + i] * k + 0.5f).toInt().coerceIn(0, 255)
+                      val bb = (res[2 * n + i] * k + 0.5f).toInt().coerceIn(0, 255)
+                      (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+                  }
+              }
+
+              /**
+               * Native-resolution fill: the photo is never shrunk. Big areas are filled window by window
+               * (each window already sees the finished neighbour), like the Colab version.
+               */
               private fun fillBox(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>) {
+                  val W = bmp.width
+                  val H = bmp.height
+                  val S = size
+                  if (W < S || H < S) {
+                      fillScaled(bmp, mask, bx, grow, match, tone, out)
+                      return
+                  }
+                  val bw = bx[2] - bx[0]
+                  val bh = bx[3] - bx[1]
+                  val gpos = maxOf(0, grow)
+                  val mgn = S / 2 + gpos + 8
+                  var rx0 = maxOf(0, bx[0] - mgn)
+                  var rx1 = minOf(W, bx[2] + mgn)
+                  var ry0 = maxOf(0, bx[1] - mgn)
+                  var ry1 = minOf(H, bx[3] + mgn)
+                  if (rx1 - rx0 < S) { rx0 = ((bx[0] + bx[2]) / 2 - S / 2).coerceIn(0, W - S); rx1 = rx0 + S }
+                  if (ry1 - ry0 < S) { ry0 = ((bx[1] + bx[3]) / 2 - S / 2).coerceIn(0, H - S); ry1 = ry0 + S }
+                  val rw = rx1 - rx0
+                  val rh = ry1 - ry0
+
+                  val m = ByteArray(rw * rh)
+                  var any = false
+                  for (yy in bx[1] until bx[3]) {
+                      for (xx in bx[0] until bx[2]) {
+                          if ((mask[yy * W + xx].toInt() and 255) > 127) { m[(yy - ry0) * rw + (xx - rx0)] = 1; any = true }
+                      }
+                  }
+                  if (!any) return
+                  val rc = maxOf(2, minOf(12, maxOf(bw, bh) / 100))
+                  val closed = erode(dilate(m, rw, rh, rc), rw, rh, rc)
+                  val mg = if (grow >= 0) dilate(closed, rw, rh, grow) else erode(closed, rw, rh, -grow)
+                  var anyMg = false
+                  for (v in mg) if (v != 0.toByte()) { anyMg = true; break }
+                  if (!anyMg) return
+
+                  val before = IntArray(rw * rh)
+                  bmp.getPixels(before, 0, rw, rx0, ry0, rw, rh)
+                  val rem = mg.copyOf()
+                  val E = S / 8
+                  val inner = S - 2 * E
+                  var guard = 0
+                  while (guard++ < 400) {
+                      var first = -1
+                      for (i in rem.indices) if (rem[i] != 0.toByte()) { first = i; break }
+                      if (first < 0) break
+                      val ay = first / rw
+                      val ax = first % rw
+                      val xa = maxOf(0, ax - inner / 2)
+                      val xb = minOf(rw, ax - inner / 2 + inner)
+                      var sx0 = rw
+                      var sx1 = -1
+                      var sy0 = rh
+                      var sy1 = -1
+                      for (y in ay until minOf(rh, ay + inner)) {
+                          for (x in xa until xb) {
+                              if (rem[y * rw + x] != 0.toByte()) {
+                                  if (x < sx0) sx0 = x
+                                  if (x > sx1) sx1 = x
+                                  if (y < sy0) sy0 = y
+                                  if (y > sy1) sy1 = y
+                              }
+                          }
+                      }
+                      val cx = (sx0 + sx1 + 1) / 2
+                      val cy = (sy0 + sy1 + 1) / 2
+                      val l = (cx - S / 2).coerceIn(0, rw - S)
+                      val t = (cy - S / 2).coerceIn(0, rh - S)
+                      var xLo = l + (if (l > 0) E else 0)
+                      var xHi = l + S - (if (l + S < rw) E else 0)
+                      var yLo = t + (if (t > 0) E else 0)
+                      var yHi = t + S - (if (t + S < rh) E else 0)
+                      if (ax < xLo || ax >= xHi || ay < yLo || ay >= yHi) { xLo = l; xHi = l + S; yLo = t; yHi = t + S }
+
+                      val wx = rx0 + l
+                      val wy = ry0 + t
+                      val px = IntArray(S * S)
+                      bmp.getPixels(px, 0, S, wx, wy, S, S)
+                      val mw = ByteArray(S * S)
+                      for (y in 0 until S) for (x in 0 until S) mw[y * S + x] = rem[(t + y) * rw + (l + x)]
+                      val full = infer(px, mw)
+                      colorFix(px, full, mw, S, S, match, tone)
+                      val d1 = dilate(mw, S, S, 1)
+                      val nw = px.copyOf()
+                      for (y in (yLo - t) until (yHi - t)) {
+                          for (x in (xLo - l) until (xHi - l)) {
+                              val i = y * S + x
+                              if (mw[i] != 0.toByte()) nw[i] = full[i]
+                              else if (d1[i] != 0.toByte()) nw[i] = avg(px[i], full[i])
+                          }
+                      }
+                      bmp.setPixels(nw, 0, S, wx, wy, S, S)
+                      for (y in yLo until yHi) for (x in xLo until xHi) rem[y * rw + x] = 0
+                  }
+                  val after = IntArray(rw * rh)
+                  bmp.getPixels(after, 0, rw, rx0, ry0, rw, rh)
+                  out.add(Patch(rx0, ry0, rw, rh, before, after))
+              }
+
+              private fun fillScaled(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>) {
                   val W = bmp.width
                   val H = bmp.height
                   val bw = bx[2] - bx[0]
@@ -2621,7 +2764,7 @@ jobs:
               private var mode by mutableIntStateOf(M_MARK)
               private var more by mutableStateOf(false)
               private var brush by mutableFloatStateOf(24f)
-              private var grow by mutableFloatStateOf(4f)
+              private var grow by mutableFloatStateOf(8f)
               private var opac by mutableFloatStateOf(0.5f)
               private var soft by mutableFloatStateOf(0.5f)
               private var flow by mutableFloatStateOf(0.6f)
@@ -3350,7 +3493,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill8.yml bundle/ || true
+          cp .github/workflows/GreyFill9.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
