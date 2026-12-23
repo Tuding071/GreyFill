@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill9.yml'
+      - '.github/workflows/GreyFill10.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill9.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill10.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -201,6 +201,9 @@ jobs:
               val size: Int
               val info: String
 
+              // variant 1, 2, 3... slightly change the hole shape and window position, which gives a different fill
+              private val extraGrow = intArrayOf(0, 3, 6, 2, 9, 4, 12, 1, 7, 5, 10, 8)
+
               init {
                   val so = OrtSession.SessionOptions()
                   so.setIntraOpNumThreads(4)
@@ -272,7 +275,7 @@ jobs:
 
               /** mask: one byte per pixel (w*h), > 127 means "remove this". Edits bmp in place and returns patches via out. */
               fun fill(
-                  bmp: Bitmap, mask: ByteArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>,
+                  bmp: Bitmap, mask: ByteArray, grow: Int, match: Float, tone: Float, variant: Int, out: MutableList<Patch>,
                   cancel: () -> Boolean, progress: (String) -> Unit
               ) {
                   val W = bmp.width
@@ -318,7 +321,7 @@ jobs:
                   for ((bi, bx) in boxes.withIndex()) {
                       if (cancel()) break
                       progress("Filling area ${bi + 1}/${boxes.size}...")
-                      fillBox(bmp, mask, bx, grow, match, tone, out)
+                      fillBox(bmp, mask, bx, grow, match, tone, variant, out)
                   }
               }
 
@@ -366,10 +369,11 @@ jobs:
                * Native-resolution fill: the photo is never shrunk. Big areas are filled window by window
                * (each window already sees the finished neighbour), like the Colab version.
                */
-              private fun fillBox(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow: Int, match: Float, tone: Float, out: MutableList<Patch>) {
+              private fun fillBox(bmp: Bitmap, mask: ByteArray, bx: IntArray, grow0: Int, match: Float, tone: Float, variant: Int, out: MutableList<Patch>) {
                   val W = bmp.width
                   val H = bmp.height
                   val S = size
+                  val grow = if (variant == 0) grow0 else grow0 + extraGrow[variant % extraGrow.size]
                   if (W < S || H < S) {
                       fillScaled(bmp, mask, bx, grow, match, tone, out)
                       return
@@ -407,6 +411,8 @@ jobs:
                   val rem = mg.copyOf()
                   val E = S / 8
                   val inner = S - 2 * E
+                  val rnd = java.util.Random(variant * 7919L + 13L)
+                  val jmax = S / 16
                   var guard = 0
                   while (guard++ < 400) {
                       var first = -1
@@ -430,8 +436,10 @@ jobs:
                               }
                           }
                       }
-                      val cx = (sx0 + sx1 + 1) / 2
-                      val cy = (sy0 + sy1 + 1) / 2
+                      val jx = if (variant == 0) 0 else rnd.nextInt(2 * jmax + 1) - jmax
+                      val jy = if (variant == 0) 0 else rnd.nextInt(2 * jmax + 1) - jmax
+                      val cx = (sx0 + sx1 + 1) / 2 + jx
+                      val cy = (sy0 + sy1 + 1) / 2 + jy
                       val l = (cx - S / 2).coerceIn(0, rw - S)
                       val t = (cy - S / 2).coerceIn(0, rh - S)
                       var xLo = l + (if (l > 0) E else 0)
@@ -1391,10 +1399,16 @@ jobs:
               var fill = false
           }
 
-          class Action(val kind: Int, val stroke: Stroke?, val patches: List<Patch>, val cleared: List<Stroke>) {
+          class Action(val kind: Int, val stroke: Stroke?, var patches: List<Patch>, val cleared: List<Stroke>) {
               var bytes = 0L
               init {
-                  for (p in patches) bytes += (p.old.size + p.new.size) * 4L
+                  recount()
+              }
+
+              fun recount() {
+                  var b = 0L
+                  for (p in patches) b += (p.old.size + p.new.size) * 4L
+                  bytes = b
               }
           }
 
@@ -1436,6 +1450,10 @@ jobs:
               var onPickDone: (() -> Unit)? = null
               var maskColor = Color.rgb(255, 40, 40)
               var onStrokeEnd: (() -> Unit)? = null
+              var onCand: (() -> Unit)? = null
+              private val candList = ArrayList<List<Patch>>()
+              private var candCur = 0
+              private var candAction: Action? = null
               private var growPrev = Int.MIN_VALUE
               private var previewMask: Bitmap? = null
               private var layerRot = 0f
@@ -1590,6 +1608,8 @@ jobs:
                   before = null
                   strokes.clear()
                   actions.clear()
+                  candList.clear()
+                  candAction = null
                   cur = null
                   wandStroke = null
                   wPx = null
@@ -2556,6 +2576,106 @@ jobs:
                   invalidate()
               }
 
+              // ---------- fill results (retry / pick one) ----------
+              private fun candActive(): Boolean {
+                  val a = candAction
+                  if (a != null && candList.isNotEmpty() && actions.lastOrNull() === a) return true
+                  if (a != null || candList.isNotEmpty()) { candList.clear(); candAction = null }
+                  return false
+              }
+
+              fun candCount(): Int = if (candActive()) candList.size else 0
+
+              fun candIndex(): Int = candCur
+
+              fun candBytes(): Long {
+                  var t = 0L
+                  for (c in candList) for (p in c) t += (p.old.size + p.new.size) * 4L
+                  return t
+              }
+
+              private fun revertPatches(p: List<Patch>) {
+                  val b = bmp ?: return
+                  for (i in p.indices.reversed()) {
+                      val q = p[i]
+                      b.setPixels(q.old, 0, q.w, q.x, q.y, q.w, q.h)
+                  }
+              }
+
+              private fun applyPatches(p: List<Patch>) {
+                  val b = bmp ?: return
+                  for (q in p) b.setPixels(q.new, 0, q.w, q.x, q.y, q.w, q.h)
+              }
+
+              /** Undo pixels of a half-finished retry. */
+              fun revertExternal(p: List<Patch>) {
+                  revertPatches(p)
+                  invalidate()
+              }
+
+              /** Back to the photo before the fill (candidates are kept) so a retry can run on it. */
+              fun candRevert() {
+                  if (!candActive()) return
+                  revertPatches(candList[candCur])
+                  invalidate()
+              }
+
+              /** Put the current candidate back (after a retry was stopped or failed). */
+              fun candRestore() {
+                  if (!candActive()) return
+                  applyPatches(candList[candCur])
+                  invalidate()
+              }
+
+              private fun candShow() {
+                  val a = candAction ?: return
+                  a.patches = candList[candCur]
+                  a.recount()
+                  onCand?.invoke()
+                  invalidate()
+              }
+
+              /** A retry finished: p is already painted on the photo. */
+              fun candAdd(p: List<Patch>) {
+                  if (!candActive()) return
+                  candList.add(p)
+                  candCur = candList.size - 1
+                  candShow()
+              }
+
+              fun candGo(delta: Int) {
+                  if (!candActive() || candList.size < 2) return
+                  revertPatches(candList[candCur])
+                  candCur = (candCur + delta + candList.size) % candList.size
+                  applyPatches(candList[candCur])
+                  candShow()
+              }
+
+              fun candDelete() {
+                  if (!candActive()) return
+                  revertPatches(candList[candCur])
+                  candList.removeAt(candCur)
+                  if (candList.isEmpty()) {
+                      val a = candAction
+                      candAction = null
+                      if (a != null) {
+                          a.patches = emptyList()
+                          undo()
+                      }
+                      onCand?.invoke()
+                      return
+                  }
+                  if (candCur >= candList.size) candCur = candList.size - 1
+                  applyPatches(candList[candCur])
+                  candShow()
+              }
+
+              fun candFinish() {
+                  candList.clear()
+                  candAction = null
+                  onCand?.invoke()
+              }
+
               // ---------- history ----------
               fun snapshotBefore() {
                   val b = bmp ?: return
@@ -2569,7 +2689,12 @@ jobs:
 
               fun applyFill(p: List<Patch>) {
                   wandStroke = null
-                  actions.add(Action(K_FILL, null, p, ArrayList(strokes)))
+                  val act = Action(K_FILL, null, p, ArrayList(strokes))
+                  actions.add(act)
+                  candList.clear()
+                  candList.add(p)
+                  candCur = 0
+                  candAction = act
                   strokes.clear()
                   mask?.eraseColor(0)
                   trim()
@@ -2592,6 +2717,7 @@ jobs:
                   if (actions.isEmpty()) return false
                   val a = actions.removeAt(actions.size - 1)
                   val b = bmp
+                  if (a === candAction) { candList.clear(); candAction = null }
                   when (a.kind) {
                       K_STROKE -> { val s = a.stroke; if (s != null) { strokes.remove(s); if (s === wandStroke) wandStroke = null } }
                       K_FILL -> {
@@ -2764,7 +2890,7 @@ jobs:
               private var mode by mutableIntStateOf(M_MARK)
               private var more by mutableStateOf(false)
               private var brush by mutableFloatStateOf(24f)
-              private var grow by mutableFloatStateOf(8f)
+              private var grow by mutableFloatStateOf(4f)
               private var opac by mutableFloatStateOf(0.5f)
               private var soft by mutableFloatStateOf(0.5f)
               private var flow by mutableFloatStateOf(0.6f)
@@ -2775,8 +2901,11 @@ jobs:
               private var healMatch by mutableFloatStateOf(1f)
               private var wandColor by mutableStateOf(true)
               private var wandSpread by mutableFloatStateOf(0.3f)
-              private var matchFill by mutableFloatStateOf(1f)
-              private var toneFill by mutableFloatStateOf(0.6f)
+              private var candN by mutableIntStateOf(0)
+              private var candK by mutableIntStateOf(0)
+              private var lastMask: ByteArray? = null
+              private var lastGrow = 0
+              private var retryVar = 0
               private var drawColor by mutableIntStateOf(0xFFFF3030.toInt())
               private var lineMode by mutableStateOf(false)
               private var aligned by mutableStateOf(true)
@@ -2815,6 +2944,8 @@ jobs:
                   view.onMsg = { m -> ui.post { status = m } }
                   view.onColor = { c -> ui.post { drawColor = c } }
                   view.onPickDone = { ui.post { pickSrcOn = false; pickColOn = false } }
+                  view.onCand = { ui.post { candN = view.candCount(); candK = view.candIndex() } }
+                  view.onChange = { ui.post { candN = view.candCount(); candK = view.candIndex() } }
                   view.onStrokeEnd = { ui.post { if (autoFill && mode == M_MARK && !busy && hasImg) fillClick() } }
                   push()
                   selModel = prefs.getString("sel", "") ?: ""
@@ -2990,6 +3121,18 @@ jobs:
                       }
                       Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.4f) { fillClick() }
                   }
+                  if (candN > 0) {
+                      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                          Btn("<", enabled = !busy && candN > 1, w = 0.6f) { view.candGo(-1) }
+                          Box(Modifier.weight(0.7f).height(42.dp), contentAlignment = Alignment.Center) {
+                              Text("${candK + 1}/$candN", color = Color.White, fontSize = 13.sp)
+                          }
+                          Btn(">", enabled = !busy && candN > 1, w = 0.6f) { view.candGo(1) }
+                          Btn("Retry", enabled = !busy, w = 1.2f) { retryClick() }
+                          Btn("Del", enabled = !busy, w = 0.9f) { view.candDelete(); status = "Result deleted" }
+                          Btn("Keep", enabled = !busy, w = 1f) { view.candFinish(); status = "Kept this result" }
+                      }
+                  }
                   if (wandOn) {
                       SliderRow("Spread", wandSpread, 0f..1f, (wandSpread * 100).roundToInt().toString() + "%") {
                           wandSpread = it
@@ -3002,8 +3145,6 @@ jobs:
                       grow = it
                       view.setGrowPreview(it.roundToInt())
                   }
-                  SliderRow("Match", matchFill, 0f..1f, (matchFill * 100).roundToInt().toString() + "%") { matchFill = it }
-                  SliderRow("Tone", toneFill, 0f..1f, (toneFill * 100).roundToInt().toString() + "%") { toneFill = it }
               }
 
               @Composable
@@ -3339,11 +3480,10 @@ jobs:
                   val f = File(modelDir, name)
                   if (name.isEmpty() || !f.exists()) { status = "Import a model first"; showModels = true; return }
                   val g = grow.roundToInt()
-                  val mt = matchFill
-                  val tn = toneFill
                   busy = true
                   cancelFlag = false
                   status = "Preparing..."
+                  view.candFinish()
                   view.snapshotBefore()
                   Thread {
                       val t0 = SystemClock.elapsedRealtime()
@@ -3357,6 +3497,9 @@ jobs:
                               ui.post { status = "Paint over what to remove first"; busy = false }
                               return@Thread
                           }
+                          lastMask = mb
+                          lastGrow = g
+                          retryVar = 0
                           if (lama == null || lamaName != name) {
                               ui.post { status = "Loading model..." }
                               lama?.close()
@@ -3364,7 +3507,7 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mb!!, g, mt, tn, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          lama!!.fill(view.bmp!!, mb!!, g, 0f, 0f, 0, patches, { cancelFlag }) { s -> ui.post { status = s } }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
@@ -3372,7 +3515,55 @@ jobs:
                       ui.post {
                           if (patches.isNotEmpty()) view.applyFill(patches)
                           status = if (err != null) "Error: $err" + (if (patches.isNotEmpty()) " (partial result kept)" else "")
-                          else "Done: ${patches.size} area(s) in $secs s. Use Restore to blend back."
+                          else "Done in $secs s. Retry makes another version; Keep or Del to choose."
+                          busy = false
+                      }
+                  }.start()
+              }
+
+              // ---------- retry: another version of the same fill ----------
+              private fun retryClick() {
+                  if (busy) return
+                  val mask = lastMask
+                  if (mask == null || view.candCount() == 0) { status = "Run Fill first, then Retry"; return }
+                  if (view.candBytes() > 150_000_000L) { status = "Too many results stored - delete some first"; return }
+                  val name = selModel
+                  val f = File(modelDir, name)
+                  if (name.isEmpty() || !f.exists()) { status = "Import a model first"; showModels = true; return }
+                  val g = lastGrow
+                  retryVar++
+                  val variant = retryVar
+                  busy = true
+                  cancelFlag = false
+                  status = "Retry $variant..."
+                  view.candRevert()
+                  Thread {
+                      val t0 = SystemClock.elapsedRealtime()
+                      val patches = ArrayList<Patch>()
+                      var err: String? = null
+                      try {
+                          if (lama == null || lamaName != name) {
+                              ui.post { status = "Loading model..." }
+                              lama?.close()
+                              lama = null
+                              lama = Lama(f.path)
+                              lamaName = name
+                          }
+                          lama!!.fill(view.bmp!!, mask, g, 0f, 0f, variant, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                      } catch (t: Throwable) {
+                          err = t.message ?: t.javaClass.simpleName
+                      }
+                      val secs = "%.1f".format((SystemClock.elapsedRealtime() - t0) / 1000f)
+                      val stopped = cancelFlag
+                      ui.post {
+                          if (err == null && !stopped && patches.isNotEmpty()) {
+                              view.candAdd(patches)
+                              status = "Version " + candN + " done in " + secs + " s. Use < > to compare, Del to drop, Keep to finish."
+                          } else {
+                              view.revertExternal(patches)
+                              view.candRestore()
+                              status = if (err != null) "Retry error: " + err else "Retry stopped"
+                          }
                           busy = false
                       }
                   }.start()
@@ -3493,7 +3684,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill9.yml bundle/ || true
+          cp .github/workflows/GreyFill10.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
