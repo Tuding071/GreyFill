@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill10.yml'
+      - '.github/workflows/GreyFill11.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill10.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill11.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -2901,6 +2901,9 @@ jobs:
               private var healMatch by mutableFloatStateOf(1f)
               private var wandColor by mutableStateOf(true)
               private var wandSpread by mutableFloatStateOf(0.3f)
+              // fill color correction: kept in the code but not shown in the UI (0 = off; raise to try 0.0..1.0)
+              private val matchFill = 0f
+              private val toneFill = 0f
               private var candN by mutableIntStateOf(0)
               private var candK by mutableIntStateOf(0)
               private var lastMask: ByteArray? = null
@@ -3507,7 +3510,7 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mb!!, g, 0f, 0f, 0, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          lama!!.fill(view.bmp!!, mb!!, g, matchFill, toneFill, 0, patches, { cancelFlag }) { s -> ui.post { status = s } }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
@@ -3549,7 +3552,7 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mask, g, 0f, 0f, variant, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          lama!!.fill(view.bmp!!, mask, g, matchFill, toneFill, variant, patches, { cancelFlag }) { s -> ui.post { status = s } }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
@@ -3684,7 +3687,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill10.yml bundle/ || true
+          cp .github/workflows/GreyFill11.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
