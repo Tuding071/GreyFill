@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill11.yml'
+      - '.github/workflows/GreyFill12.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill11.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill12.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -2834,7 +2834,11 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import androidx.compose.ui.viewinterop.AndroidView
+          import java.io.ByteArrayOutputStream
           import java.io.File
+          import kotlin.math.abs
+          import kotlin.math.ceil
+          import kotlin.math.floor
           import kotlin.math.roundToInt
 
           private val cBg = Color(0xFF121212)
@@ -2931,6 +2935,9 @@ jobs:
               private var lamaName = ""
               private var srcName = "image"
               private var srcMime: String? = null
+              private var srcUri: Uri? = null
+              private var srcScaled = false
+              @Volatile private var decScaled = false
 
               private val pickImage = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) loadImage(u) }
               private val pickModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) importModel(u) }
@@ -3403,6 +3410,7 @@ jobs:
 
               // ---------- images ----------
               private fun decode(u: Uri, maxSide: Int, pixCap: Long): Bitmap {
+                  decScaled = false
                   var bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, u)) { dec, info, _ ->
                       dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                       dec.isMutableRequired = true
@@ -3410,11 +3418,12 @@ jobs:
                       val w = info.size.width
                       val h = info.size.height
                       while ((w / s).toLong() * (h / s) > pixCap) s *= 2
-                      if (s > 1) dec.setTargetSampleSize(s)
+                      if (s > 1) { dec.setTargetSampleSize(s); decScaled = true }
                   }
                   if (bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
                   val mx = maxOf(bmp.width, bmp.height)
                   if (mx > maxSide) {
+                      decScaled = true
                       val f = maxSide.toFloat() / mx
                       bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).roundToInt(), (bmp.height * f).roundToInt(), true)
                   }
@@ -3429,11 +3438,14 @@ jobs:
                   Thread {
                       try {
                           val b = decode(u, 4096, 16_000_000L)
+                          val scaledNow = decScaled
                           val name = queryName(u) ?: "image"
                           val mime = contentResolver.getType(u)
                           ui.post {
                               srcName = name
                               srcMime = mime
+                              srcUri = u
+                              srcScaled = scaledNow
                               view.setImage(b)
                               hasImg = true
                               layerOn = false
@@ -3572,28 +3584,211 @@ jobs:
                   }.start()
               }
 
-              // ---------- save ----------
+              // ---------- save: same type, same resolution, about the same file size ----------
+              /** 0 jpeg, 1 webp (lossy), 2 webp (lossless), 3 png, 4 unknown */
+              private fun sniff(u: Uri): Int {
+                  val buf = ByteArray(64)
+                  val n = try { contentResolver.openInputStream(u)?.use { it.read(buf) } ?: 0 } catch (_: Throwable) { 0 }
+                  if (n >= 3 && buf[0] == 0xFF.toByte() && buf[1] == 0xD8.toByte()) return 0
+                  if (n >= 8 && buf[0] == 0x89.toByte() && buf[1] == 0x50.toByte() && buf[2] == 0x4E.toByte() && buf[3] == 0x47.toByte()) return 3
+                  if (n >= 16 && String(buf, 0, 4, Charsets.ISO_8859_1) == "RIFF" && String(buf, 8, 4, Charsets.ISO_8859_1) == "WEBP") {
+                      val s = String(buf, 12, minOf(n - 12, 40), Charsets.ISO_8859_1)
+                      return if (s.contains("VP8L")) 2 else 1
+                  }
+                  return 4
+              }
+
+              private fun decodeFull(u: Uri): Bitmap {
+                  var bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, u)) { dec, _, _ ->
+                      dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                      dec.isMutableRequired = true
+                  }
+                  if (bmp.config != Bitmap.Config.ARGB_8888 || !bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                  return bmp
+              }
+
+              private fun blurMask(m: ByteArray, w: Int, h: Int, r: Int): ByteArray {
+                  val t = ByteArray(w * h)
+                  for (y in 0 until h) {
+                      val o = y * w
+                      var s = 0
+                      var lo = 0
+                      var hi = -1
+                      for (x in 0 until w) {
+                          val nh = minOf(w - 1, x + r)
+                          while (hi < nh) { hi++; s += m[o + hi].toInt() and 255 }
+                          val nl = maxOf(0, x - r)
+                          while (lo < nl) { s -= m[o + lo].toInt() and 255; lo++ }
+                          t[o + x] = (s / (hi - lo + 1)).toByte()
+                      }
+                  }
+                  val out = ByteArray(w * h)
+                  val acc = IntArray(w)
+                  var lo = 0
+                  var hi = -1
+                  for (y in 0 until h) {
+                      val nh = minOf(h - 1, y + r)
+                      while (hi < nh) { hi++; for (x in 0 until w) acc[x] += t[hi * w + x].toInt() and 255 }
+                      val nl = maxOf(0, y - r)
+                      while (lo < nl) { for (x in 0 until w) acc[x] -= t[lo * w + x].toInt() and 255; lo++ }
+                      val cnt = hi - lo + 1
+                      for (x in 0 until w) out[y * w + x] = (acc[x] / cnt).toByte()
+                  }
+                  return out
+              }
+
+              private fun maskAt(m: ByteArray, w: Int, h: Int, sx: Float, sy: Float): Float {
+                  val u = sx - 0.5f
+                  val v = sy - 0.5f
+                  val x0 = floor(u).toInt()
+                  val y0 = floor(v).toInt()
+                  val fx = u - x0
+                  val fy = v - y0
+                  fun g(x: Int, y: Int): Int = m[minOf(h - 1, maxOf(0, y)) * w + minOf(w - 1, maxOf(0, x))].toInt() and 255
+                  val a = g(x0, y0) * (1 - fx) + g(x0 + 1, y0) * fx
+                  val b2 = g(x0, y0 + 1) * (1 - fx) + g(x0 + 1, y0 + 1) * fx
+                  return (a * (1 - fy) + b2 * fy) / 255f
+              }
+
+              /**
+               * The photo was edited at a reduced size. Put the edits back onto the ORIGINAL full-size photo:
+               * everything you did not touch stays pixel-for-pixel the original; only the edited spots are upscaled.
+               */
+              private fun compositeFull(b: Bitmap, u: Uri): Bitmap? {
+                  val w = b.width
+                  val h = b.height
+                  val ref = decode(u, 4096, 16_000_000L)
+                  if (ref.width != w || ref.height != h) { ref.recycle(); return null }
+                  val a = IntArray(w)
+                  val r = IntArray(w)
+                  var mask = ByteArray(w * h)
+                  var x0 = w
+                  var x1 = -1
+                  var y0 = h
+                  var y1 = -1
+                  for (y in 0 until h) {
+                      b.getPixels(a, 0, w, 0, y, w, 1)
+                      ref.getPixels(r, 0, w, 0, y, w, 1)
+                      for (x in 0 until w) {
+                          if (a[x] != r[x]) {
+                              mask[y * w + x] = 1
+                              if (x < x0) x0 = x
+                              if (x > x1) x1 = x
+                              if (y < y0) y0 = y
+                              if (y > y1) y1 = y
+                          }
+                      }
+                  }
+                  ref.recycle()
+                  val fb = decodeFull(u)
+                  if (x1 < 0) return fb
+                  mask = Img.dilate(mask, w, h, 4)
+                  for (i in mask.indices) if (mask[i] != 0.toByte()) mask[i] = 255.toByte()
+                  mask = blurMask(mask, w, h, 3)
+                  val sx = fb.width.toFloat() / w
+                  val sy = fb.height.toFloat() / h
+                  val ex0 = maxOf(0, x0 - 10)
+                  val ey0 = maxOf(0, y0 - 10)
+                  val ex1 = minOf(w, x1 + 11)
+                  val ey1 = minOf(h, y1 + 11)
+                  val fx0 = maxOf(0, floor(ex0 * sx).toInt())
+                  val fy0 = maxOf(0, floor(ey0 * sy).toInt())
+                  val fx1 = minOf(fb.width, ceil(ex1 * sx).toInt())
+                  val fy1 = minOf(fb.height, ceil(ey1 * sy).toInt())
+                  val sw = fx1 - fx0
+                  var ys = fy0
+                  while (ys < fy1) {
+                      val ye = minOf(fy1, ys + 64)
+                      val strip = IntArray(sw * (ye - ys))
+                      fb.getPixels(strip, 0, sw, fx0, ys, sw, ye - ys)
+                      val er0 = maxOf(0, floor(ys / sy).toInt() - 2)
+                      val er1 = minOf(h, ceil(ye / sy).toInt() + 3)
+                      val buf = IntArray(w * (er1 - er0))
+                      b.getPixels(buf, 0, w, 0, er0, w, er1 - er0)
+                      for (yy in ys until ye) {
+                          val ey = (yy + 0.5f) / sy
+                          for (xx in fx0 until fx1) {
+                              val exf = (xx + 0.5f) / sx
+                              val mw = maskAt(mask, w, h, exf, ey)
+                              if (mw <= 0.004f) continue
+                              val e = bilinear(buf, w, er1 - er0, exf, ey - er0)
+                              if ((e ushr 24) == 0) continue
+                              val i = (yy - ys) * sw + (xx - fx0)
+                              strip[i] = Engine.blend(strip[i], e, mw)
+                          }
+                      }
+                      fb.setPixels(strip, 0, sw, fx0, ys, sw, ye - ys)
+                      ys = ye
+                  }
+                  return fb
+              }
+
+              private fun encodeMatched(b: Bitmap, fmt: Bitmap.CompressFormat, target: Long, lossy: Boolean): Pair<ByteArray, Int> {
+                  fun enc(q: Int): ByteArray {
+                      val bo = ByteArrayOutputStream()
+                      if (!b.compress(fmt, q, bo)) throw IllegalStateException("Encoding failed")
+                      return bo.toByteArray()
+                  }
+                  if (!lossy || target <= 0L) return Pair(enc(100), 100)
+                  var lo = 30
+                  var hi = 100
+                  var best: ByteArray? = null
+                  var bestQ = 100
+                  var bestDiff = Long.MAX_VALUE
+                  while (lo <= hi) {
+                      val mid = (lo + hi) / 2
+                      val d = enc(mid)
+                      val diff = abs(d.size.toLong() - target)
+                      if (diff < bestDiff) { bestDiff = diff; best = d; bestQ = mid }
+                      if (d.size > target) hi = mid - 1 else lo = mid + 1
+                  }
+                  return Pair(best!!, bestQ)
+              }
+
+              private fun mb(n: Long): String = "%.2f MB".format(n / 1048576.0)
+
               private fun save() {
                   val b = view.bmp ?: return
                   if (busy) return
                   busy = true
                   status = "Saving..."
+                  val u = srcUri
+                  val scaled = srcScaled
                   Thread {
                       try {
-                          val m = (srcMime ?: "").lowercase()
-                          val e0 = srcName.substringAfterLast('.', "").lowercase()
-                          val kind = when {
-                              m.contains("jpeg") || e0 == "jpg" || e0 == "jpeg" -> 0
-                              m.contains("webp") || e0 == "webp" -> 1
-                              else -> 2
+                          var kind = if (u != null) sniff(u) else 4
+                          if (kind == 4) {
+                              val m = (srcMime ?: "").lowercase()
+                              val e0 = srcName.substringAfterLast('.', "").lowercase()
+                              kind = when {
+                                  m.contains("jpeg") || e0 == "jpg" || e0 == "jpeg" -> 0
+                                  m.contains("webp") || e0 == "webp" -> 1
+                                  else -> 3
+                              }
                           }
+                          val target = if (u != null) querySize(u) else -1L
+                          var out = b
+                          var note = ""
+                          if (scaled && u != null) {
+                              ui.post { status = "Rebuilding at the original resolution..." }
+                              try {
+                                  val c = compositeFull(b, u)
+                                  if (c != null) out = c else note = " (kept edit size)"
+                              } catch (t: Throwable) {
+                                  note = " (kept edit size: not enough memory)"
+                              }
+                          }
+                          ui.post { status = "Encoding..." }
                           val fmt = when (kind) {
                               0 -> Bitmap.CompressFormat.JPEG
-                              1 -> if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP
+                              1 -> if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+                              2 -> if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP
                               else -> Bitmap.CompressFormat.PNG
                           }
-                          val ext = arrayOf("jpg", "webp", "png")[kind]
-                          val mime = arrayOf("image/jpeg", "image/webp", "image/png")[kind]
+                          val lossy = kind == 0 || kind == 1
+                          val (bytes, q) = encodeMatched(out, fmt, target, lossy)
+                          val ext = if (kind == 0) "jpg" else if (kind == 1 || kind == 2) "webp" else "png"
+                          val mime = if (kind == 0) "image/jpeg" else if (kind == 1 || kind == 2) "image/webp" else "image/png"
                           val base = srcName.substringBeforeLast('.').ifEmpty { "image" }
                           val fname = base + "_fill." + ext
                           val v = ContentValues().apply {
@@ -3604,11 +3799,14 @@ jobs:
                           }
                           val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
                               ?: throw IllegalStateException("Could not create the file")
-                          val ok = contentResolver.openOutputStream(uri)!!.use { b.compress(fmt, 100, it) }
-                          if (!ok) throw IllegalStateException("Encoding failed")
+                          contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
                           val v2 = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                           contentResolver.update(uri, v2, null, null)
-                          ui.post { status = "Saved: Pictures/GreyFill/$fname"; busy = false }
+                          val qs = if (lossy) " q" + q else ""
+                          val orig = if (target > 0) " (original " + mb(target) + ")" else ""
+                          val w = out.width
+                          val h = out.height
+                          ui.post { status = "Saved " + fname + ": " + w + " x " + h + ", " + mb(bytes.size.toLong()) + qs + orig + note; busy = false }
                       } catch (t: Throwable) {
                           ui.post { status = "Save failed: ${t.message ?: t.javaClass.simpleName}"; busy = false }
                       }
@@ -3687,7 +3885,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill11.yml bundle/ || true
+          cp .github/workflows/GreyFill12.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
