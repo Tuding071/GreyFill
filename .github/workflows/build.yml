@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill12.yml'
+      - '.github/workflows/GreyFill13.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill12.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill13.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -201,6 +201,36 @@ jobs:
               val size: Int
               val info: String
 
+              // progress info (read by the UI to show a % while filling)
+              @Volatile var boxIdx = 0
+              @Volatile var boxCount = 1
+              @Volatile var winDone = 0
+              @Volatile var winTotal = 1
+              @Volatile var winStartMs = 0L
+              @Volatile var avgWinSec = 6f
+
+              private fun creep(): Float =
+                  ((System.currentTimeMillis() - winStartMs) / 1000f / maxOf(1f, avgWinSec)).coerceIn(0f, 0.95f)
+
+              /** 0..0.99 estimate of how far the fill is. */
+              fun progressNow(): Float {
+                  val per = 1f / maxOf(1, winTotal)
+                  val inBox = ((winDone + creep()) * per).coerceAtMost(0.99f)
+                  return ((boxIdx + inBox) / maxOf(1, boxCount)).coerceIn(0f, 0.99f)
+              }
+
+              fun stageNow(): String {
+                  val c = creep()
+                  val phase = when {
+                      c < 0.08f -> "reading the marked area"
+                      c < 0.2f -> "building the context window"
+                      c < 0.75f -> "running the LaMa model"
+                      c < 0.9f -> "blending the edges"
+                      else -> "finishing this window"
+                  }
+                  return "area " + (boxIdx + 1) + "/" + boxCount + ", window " + minOf(winDone + 1, winTotal) + "/" + winTotal + ": " + phase
+              }
+
               // variant 1, 2, 3... slightly change the hole shape and window position, which gives a different fill
               private val extraGrow = intArrayOf(0, 3, 6, 2, 9, 4, 12, 1, 7, 5, 10, 8)
 
@@ -318,8 +348,13 @@ jobs:
                       }
                       boxes.add(intArrayOf(x0 * B, y0 * B, minOf(W, (x1 + 1) * B), minOf(H, (y1 + 1) * B)))
                   }
+                  boxCount = maxOf(1, boxes.size)
                   for ((bi, bx) in boxes.withIndex()) {
                       if (cancel()) break
+                      boxIdx = bi
+                      winDone = 0
+                      winTotal = 1
+                      winStartMs = System.currentTimeMillis()
                       progress("Filling area ${bi + 1}/${boxes.size}...")
                       fillBox(bmp, mask, bx, grow, match, tone, variant, out)
                   }
@@ -411,6 +446,11 @@ jobs:
                   val rem = mg.copyOf()
                   val E = S / 8
                   val inner = S - 2 * E
+                  var area = 0
+                  for (v in mg) if (v != 0.toByte()) area++
+                  winTotal = maxOf(1, Math.ceil(area / (inner.toDouble() * inner * 0.45)).toInt())
+                  winDone = 0
+                  winStartMs = System.currentTimeMillis()
                   val rnd = java.util.Random(variant * 7919L + 13L)
                   val jmax = S / 16
                   var guard = 0
@@ -448,6 +488,7 @@ jobs:
                       var yHi = t + S - (if (t + S < rh) E else 0)
                       if (ax < xLo || ax >= xHi || ay < yLo || ay >= yHi) { xLo = l; xHi = l + S; yLo = t; yHi = t + S }
 
+                      winStartMs = System.currentTimeMillis()
                       val wx = rx0 + l
                       val wy = ry0 + t
                       val px = IntArray(S * S)
@@ -467,6 +508,9 @@ jobs:
                       }
                       bmp.setPixels(nw, 0, S, wx, wy, S, S)
                       for (y in yLo until yHi) for (x in xLo until xHi) rem[y * rw + x] = 0
+                      val dur = (System.currentTimeMillis() - winStartMs) / 1000f
+                      avgWinSec = avgWinSec * 0.5f + dur * 0.5f
+                      winDone++
                   }
                   val after = IntArray(rw * rh)
                   bmp.getPixels(after, 0, rw, rx0, ry0, rw, rh)
@@ -1460,7 +1504,7 @@ jobs:
 
               // magic wand
               var wandOn = false
-              var wandColor = true
+              var wandMode = 0 // 0 color, 1 object, 2 both
               var wandSpread = 0.3f
               private var wandStroke: Stroke? = null
               private var wsx = 0f
@@ -1636,7 +1680,8 @@ jobs:
               }
 
               override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-                  fit()
+                  // keep the user's zoom/position when the panel below changes height; only fit on the very first layout
+                  if (ow == 0 || oh == 0) fit()
               }
 
               // ---------- drawing the view ----------
@@ -2007,19 +2052,20 @@ jobs:
                   var maxX = sx
                   var minY = sy
                   var maxY = sy
-                  if (wandColor) {
+                  // color of the tapped spot (3x3 average)
+                  var sr = 0
+                  var sg = 0
+                  var sb = 0
+                  var n = 0
+                  for (yy in max(0, sy - 1)..min(sh - 1, sy + 1)) for (xx in max(0, sx - 1)..min(sw - 1, sx + 1)) {
+                      val p = px[yy * sw + xx]
+                      sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255; n++
+                  }
+                  sr /= n; sg /= n; sb /= n
+                  val thr = 6f + wandSpread * 250f
+                  val thr2 = (thr * thr).toInt()
+                  if (wandMode == 0) {
                       // Color: grow over connected pixels that look like the tapped spot
-                      var sr = 0
-                      var sg = 0
-                      var sb = 0
-                      var n = 0
-                      for (yy in max(0, sy - 1)..min(sh - 1, sy + 1)) for (xx in max(0, sx - 1)..min(sw - 1, sx + 1)) {
-                          val p = px[yy * sw + xx]
-                          sr += (p shr 16) and 255; sg += (p shr 8) and 255; sb += p and 255; n++
-                      }
-                      sr /= n; sg /= n; sb /= n
-                      val thr = 6f + wandSpread * 250f
-                      val thr2 = (thr * thr).toInt()
                       val q = wQueue
                       var qh = 0
                       var qt = 0
@@ -2050,7 +2096,8 @@ jobs:
                           }
                       }
                   } else {
-                      // Shape: spread outward from the tap, but strong edges slow it down, so it fills the shape first
+                      // Object: spread outward from the tap, strong edges slow it down so it fills the shape first.
+                      // Both (mode 2): the same, but it also only enters pixels that look like the tapped spot.
                       if (wDist.size != sw * sh) wDist = IntArray(sw * sh)
                       java.util.Arrays.fill(wDist, Int.MAX_VALUE)
                       val budget = (40f + wandSpread * wandSpread * 8f * 0.45f * max(sw, sh)).toInt()
@@ -2077,6 +2124,12 @@ jobs:
                               if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue
                               val ni = ny * sw + nx
                               val pn = px[ni]
+                              if (wandMode == 2) {
+                                  val cr = ((pn shr 16) and 255) - sr
+                                  val cg = ((pn shr 8) and 255) - sg
+                                  val cb = (pn and 255) - sb
+                                  if (cr * cr + cg * cg + cb * cb > thr2) continue
+                              }
                               val dr = Math.abs(((pc shr 16) and 255) - ((pn shr 16) and 255))
                               val dg = Math.abs(((pc shr 8) and 255) - ((pn shr 8) and 255))
                               val db = Math.abs((pc and 255) - (pn and 255))
@@ -2116,8 +2169,8 @@ jobs:
                   refreshWand()
               }
 
-              fun setWandColorMode(c: Boolean) {
-                  wandColor = c
+              fun changeWandMode(mode: Int) {
+                  wandMode = mode
                   refreshWand()
               }
 
@@ -2903,7 +2956,7 @@ jobs:
               private var boxTool by mutableStateOf(false)
               private var healReach by mutableFloatStateOf(2f)
               private var healMatch by mutableFloatStateOf(1f)
-              private var wandColor by mutableStateOf(true)
+              private var wandMode by mutableIntStateOf(0)
               private var wandSpread by mutableFloatStateOf(0.3f)
               // fill color correction: kept in the code but not shown in the UI (0 = off; raise to try 0.0..1.0)
               private val matchFill = 0f
@@ -2925,7 +2978,6 @@ jobs:
               private var patchFlip by mutableStateOf(false)
               private var layerOn by mutableStateOf(false)
               private var maskColor by mutableIntStateOf(0xFFFF2828.toInt())
-              private var autoFill by mutableStateOf(false)
               private var colorForMask by mutableStateOf(false)
               private var layerRotUi by mutableFloatStateOf(0f)
               private var placeOp by mutableFloatStateOf(1f)
@@ -2956,7 +3008,6 @@ jobs:
                   view.onPickDone = { ui.post { pickSrcOn = false; pickColOn = false } }
                   view.onCand = { ui.post { candN = view.candCount(); candK = view.candIndex() } }
                   view.onChange = { ui.post { candN = view.candCount(); candK = view.candIndex() } }
-                  view.onStrokeEnd = { ui.post { if (autoFill && mode == M_MARK && !busy && hasImg) fillClick() } }
                   push()
                   selModel = prefs.getString("sel", "") ?: ""
                   refreshModels()
@@ -3122,12 +3173,9 @@ jobs:
                           Btn("Add", enabled = !busy) { view.boxApply(false) }
                           Btn("Cut", enabled = !busy) { view.boxApply(true) }
                       } else if (wandOn) {
-                          Btn("Color", on = wandColor) { wandColor = true; view.setWandColorMode(true) }
-                          Btn("Object", on = !wandColor) { wandColor = false; view.setWandColorMode(false) }
-                      }
-                      Btn("Auto", on = autoFill) {
-                          autoFill = !autoFill
-                          status = if (autoFill) "Auto fill ON: brush strokes and box Add fill when done (Wand never auto-fills)" else "Auto fill off"
+                          Btn("Color", on = wandMode == 0) { wandMode = 0; view.changeWandMode(0) }
+                          Btn("Object", on = wandMode == 1) { wandMode = 1; view.changeWandMode(1) }
+                          Btn("Both", on = wandMode == 2) { wandMode = 2; view.changeWandMode(2) }
                       }
                       Btn(if (busy) "Stop" else "Fill", enabled = hasImg, w = 1.4f) { fillClick() }
                   }
@@ -3483,6 +3531,30 @@ jobs:
                   }.start()
               }
 
+              // ---------- fill progress (% and stage text) ----------
+              @Volatile private var filling = false
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      val l = lama
+                      if (filling && l != null) {
+                          val p = (l.progressNow() * 100).toInt()
+                          status = "Filling " + p + "%  -  " + l.stageNow()
+                          ui.postDelayed(this, 400)
+                      }
+                  }
+              }
+
+              private fun startTicker() {
+                  filling = true
+                  ui.removeCallbacks(ticker)
+                  ui.post(ticker)
+              }
+
+              private fun stopTicker() {
+                  filling = false
+                  ui.removeCallbacks(ticker)
+              }
+
               // ---------- fill ----------
               private fun fillClick() {
                   if (busy) {
@@ -3522,12 +3594,14 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mb!!, g, matchFill, toneFill, 0, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          ui.post { startTicker() }
+                          lama!!.fill(view.bmp!!, mb!!, g, matchFill, toneFill, 0, patches, { cancelFlag }) { _ -> }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
                       val secs = "%.1f".format((SystemClock.elapsedRealtime() - t0) / 1000f)
                       ui.post {
+                          stopTicker()
                           if (patches.isNotEmpty()) view.applyFill(patches)
                           status = if (err != null) "Error: $err" + (if (patches.isNotEmpty()) " (partial result kept)" else "")
                           else "Done in $secs s. Retry makes another version; Keep or Del to choose."
@@ -3564,13 +3638,15 @@ jobs:
                               lama = Lama(f.path)
                               lamaName = name
                           }
-                          lama!!.fill(view.bmp!!, mask, g, matchFill, toneFill, variant, patches, { cancelFlag }) { s -> ui.post { status = s } }
+                          ui.post { startTicker() }
+                          lama!!.fill(view.bmp!!, mask, g, matchFill, toneFill, variant, patches, { cancelFlag }) { _ -> }
                       } catch (t: Throwable) {
                           err = t.message ?: t.javaClass.simpleName
                       }
                       val secs = "%.1f".format((SystemClock.elapsedRealtime() - t0) / 1000f)
                       val stopped = cancelFlag
                       ui.post {
+                          stopTicker()
                           if (err == null && !stopped && patches.isNotEmpty()) {
                               view.candAdd(patches)
                               status = "Version " + candN + " done in " + secs + " s. Use < > to compare, Del to drop, Keep to finish."
@@ -3885,7 +3961,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill12.yml bundle/ || true
+          cp .github/workflows/GreyFill13.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
