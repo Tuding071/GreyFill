@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill14.yml'
+      - '.github/workflows/GreyFill15.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill14.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill15.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -1499,6 +1499,7 @@ jobs:
           import kotlin.math.max
           import kotlin.math.min
           import kotlin.math.sin
+          import kotlin.math.sqrt
 
           const val M_MARK = 0
           const val M_RESTORE = 1
@@ -1577,6 +1578,14 @@ jobs:
               private var growPrev = Int.MIN_VALUE
               private var previewMask: Bitmap? = null
               private var layerRot = 0f
+              private var layerScaleCur = 1f
+              private var layerAlpha0: ByteArray? = null
+              private var lsx = 0f
+              private var lsy = 0f
+              private val lInv = Matrix()
+              var patchTool = 0 // no layer: 0 select to copy, 1 unselect, 2 erase placed patch
+              var layerTool = 0 // layer: 0 move, 1 erase part of the layer, 2 unerase
+              var blend = 0f
 
               // magic wand
               var wandOn = false
@@ -1815,7 +1824,7 @@ jobs:
                       mat.mapPoints(p)
                       c.drawLine(p[0], p[1], p[2], p[3], ring)
                   }
-                  if (gm == 1 || gm == 2) c.drawCircle(tx, ty, brushDp * dens / 2f, ring)
+                  if (gm == 1 || gm == 2 || (lg == 7 && mode == M_PATCH)) c.drawCircle(tx, ty, brushDp * dens / 2f, ring)
               }
 
               private fun drawCross(c: Canvas, x: Float, y: Float) {
@@ -1848,7 +1857,7 @@ jobs:
                   val path = Path()
                   path.moveTo(p[0], p[1])
                   path.lineTo(p[0] + 0.01f, p[1])
-                  val s = Stroke(path, brushDp * dens / scale(), erase)
+                  val s = Stroke(path, brushDp * dens / scale(), if (mode == M_PATCH) patchTool == 1 else erase)
                   cur = s
                   setPaint(s)
                   maskCanvas?.drawPath(path, strokePaint)
@@ -2456,8 +2465,8 @@ jobs:
                       MotionEvent.ACTION_DOWN -> {
                           if (pickSource || pickColor) { doPick(e.x, e.y); gm = 0; return true }
                           if (lockedFn()) { gm = 0; return true }
-                          gm = if (mode == M_MARK) {
-                              if (wandOn) { downX = e.x; downY = e.y; 4 } else { startStroke(e.x, e.y); 1 }
+                          gm = if (mode == M_MARK || (mode == M_PATCH && patchTool < 2)) {
+                              if (mode == M_MARK && wandOn) { downX = e.x; downY = e.y; 4 } else { startStroke(e.x, e.y); 1 }
                           } else if (startPixel(e.x, e.y)) 2 else 0
                       }
                       MotionEvent.ACTION_POINTER_DOWN -> {
@@ -2498,7 +2507,9 @@ jobs:
                   b.getPixels(px, 0, lw, 0, 0, lw, lh)
                   layerBmp = b
                   layerPx = px
+                  layerAlpha0 = ByteArray(lw * lh) { (px[it] ushr 24).toByte() }
                   layerRot = 0f
+                  layerScaleCur = 1f
                   val la = lw.toFloat() / lh
                   val tw = min(img.width * 0.6f, img.height * 0.6f * la)
                   val th = tw / la
@@ -2515,6 +2526,8 @@ jobs:
               fun discardLayer() {
                   layerBmp = null
                   layerPx = null
+                  layerAlpha0 = null
+                  lg = 0
                   shiftR = 0f; shiftG = 0f; shiftB = 0f
                   invalidate()
               }
@@ -2579,6 +2592,13 @@ jobs:
               private fun layerTouch(e: MotionEvent): Boolean {
                   when (e.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
+                          if (layerTool != 0) {
+                              lg = 7
+                              lsx = e.x; lsy = e.y
+                              tx = e.x; ty = e.y
+                              layerPaint(e.x, e.y)
+                              return true
+                          }
                           val p = toImg(e.x, e.y)
                           var best = 32f * dens / scale()
                           var ci = -1
@@ -2603,6 +2623,7 @@ jobs:
                       }
                       MotionEvent.ACTION_MOVE -> {
                           when (lg) {
+                              7 -> layerStroke(e.x, e.y)
                               1 -> {
                                   val p = toImg(e.x, e.y)
                                   quad[2 * lc] = p[0]; quad[2 * lc + 1] = p[1]
@@ -2680,7 +2701,8 @@ jobs:
                   if (x1 <= x0 || y1 <= y0) { onMsg?.invoke("The layer is outside the photo"); return false }
                   snapshotBefore()
                   val t = Tiles(b)
-                  Engine.region(b, t, x0, y0, x1, y1, placeOpacity, LayerSrc(px, lw, lh, hm, 0f, 0f, 0f, 0f))
+                  val eff = if (blend > 0.01f) softenAlpha(px, lw, lh, max(1, (blend * 0.04f * max(lw, lh)).toInt())) else px
+                  Engine.region(b, t, x0, y0, x1, y1, placeOpacity, LayerSrc(eff, lw, lh, hm, 0f, 0f, 0f, 0f))
                   if (!t.isEmpty()) {
                       actions.add(Action(K_EDIT, null, t.patches(), emptyList()))
                       trim()
@@ -2706,6 +2728,162 @@ jobs:
                       quad[2 * i + 1] = cy + vx * sn + vy * cs
                   }
                   invalidate()
+              }
+
+              // ---------- layer erase / unerase brush, scale, copy from photo ----------
+              private fun layerStroke(sx: Float, sy: Float) {
+                  tx = sx; ty = sy
+                  val d = hypot(sx - lsx, sy - lsy)
+                  val sp = max(2f, brushDp * dens / 2f * 0.25f)
+                  if (d >= sp) {
+                      val n = min(40, (d / sp).toInt())
+                      for (i in 1..n) layerPaint(lsx + (sx - lsx) * i / n, lsy + (sy - lsy) * i / n)
+                      lsx = sx; lsy = sy
+                  }
+                  invalidate()
+              }
+
+              private fun layerPaint(sx: Float, sy: Float) {
+                  val px = layerPx ?: return
+                  val a0 = layerAlpha0 ?: return
+                  val lm = layerMatrix() ?: return
+                  if (!lm.invert(lInv)) return
+                  val p = toImg(sx, sy)
+                  val pt = floatArrayOf(p[0], p[1])
+                  lInv.mapPoints(pt)
+                  val top = hypot(quad[2] - quad[0], quad[3] - quad[1])
+                  val r = max(0.5f, brushDp * dens / 2f / scale() * (lw / max(1f, top)))
+                  val cx = pt[0]
+                  val cy = pt[1]
+                  val x0 = max(0, floor(cx - r).toInt())
+                  val y0 = max(0, floor(cy - r).toInt())
+                  val x1 = min(lw, ceil(cx + r).toInt() + 1)
+                  val y1 = min(lh, ceil(cy + r).toInt() + 1)
+                  if (x1 <= x0 || y1 <= y0) return
+                  val inner = r * (1f - soft)
+                  val span = max(r - inner, 1e-3f)
+                  val r2 = r * r
+                  for (y in y0 until y1) for (x in x0 until x1) {
+                      val dx = x + 0.5f - cx
+                      val dy = y + 0.5f - cy
+                      val d2 = dx * dx + dy * dy
+                      if (d2 > r2) continue
+                      var wt = 1f
+                      if (d2 > inner * inner) {
+                          val t = (sqrt(d2) - inner) / span
+                          wt = 1f - t * t * (3f - 2f * t)
+                      }
+                      val k = (flow * wt).coerceIn(0f, 1f)
+                      val i = y * lw + x
+                      val p0 = px[i]
+                      val a = p0 ushr 24
+                      val na = if (layerTool == 1) (a * (1f - k)).toInt() else (a + ((a0[i].toInt() and 255) - a) * k).toInt()
+                      px[i] = (na.coerceIn(0, 255) shl 24) or (p0 and 0xFFFFFF)
+                  }
+                  layerBmp?.setPixels(px, y0 * lw + x0, lw, x0, y0, x1 - x0, y1 - y0)
+                  invalidate()
+              }
+
+              /** Zoom-style resize of the layer around its center (v = 1 is the starting size). */
+              fun scaleLayerTo(v: Float) {
+                  if (layerPx == null) return
+                  val f = v / layerScaleCur
+                  layerScaleCur = v
+                  var cx = 0f
+                  var cy = 0f
+                  for (i in 0..3) { cx += quad[2 * i] / 4f; cy += quad[2 * i + 1] / 4f }
+                  for (i in 0..3) {
+                      quad[2 * i] = cx + (quad[2 * i] - cx) * f
+                      quad[2 * i + 1] = cy + (quad[2 * i + 1] - cy) * f
+                  }
+                  invalidate()
+              }
+
+              /** Alpha edge softening: alpha * (blurred alpha), so the rim fades inward without a dark fringe. */
+              private fun softenAlpha(px: IntArray, w: Int, h: Int, r: Int): IntArray {
+                  val win = 2 * r + 1
+                  val t = IntArray(w * h)
+                  for (y in 0 until h) {
+                      val o = y * w
+                      var s = 0
+                      for (x in 0 until minOf(w, r)) s += px[o + x] ushr 24
+                      for (x in 0 until w) {
+                          val add = x + r
+                          if (add < w) s += px[o + add] ushr 24
+                          val rem = x - r - 1
+                          if (rem >= 0) s -= px[o + rem] ushr 24
+                          t[o + x] = s
+                      }
+                  }
+                  val out = px.copyOf()
+                  val denom = win.toFloat() * win * 255f
+                  for (x in 0 until w) {
+                      var s = 0
+                      for (y in 0 until minOf(h, r)) s += t[y * w + x]
+                      for (y in 0 until h) {
+                          val add = y + r
+                          if (add < h) s += t[add * w + x]
+                          val rem = y - r - 1
+                          if (rem >= 0) s -= t[rem * w + x]
+                          val i = y * w + x
+                          val a = px[i] ushr 24
+                          val na = (a * (s / denom)).toInt().coerceIn(0, 255)
+                          out[i] = (na shl 24) or (px[i] and 0xFFFFFF)
+                      }
+                  }
+                  return out
+              }
+
+              /** Copy: lifts what you brushed in Patch/Select into a movable layer sitting right over the original spot. */
+              fun liftSelection(): Boolean {
+                  val b = bmp ?: return false
+                  val mb = maskBytes()
+                  if (mb == null) { onMsg?.invoke("Brush over what you want to copy first"); return false }
+                  val W = b.width
+                  val H = b.height
+                  var x0 = W
+                  var x1 = -1
+                  var y0 = H
+                  var y1 = -1
+                  for (y in 0 until H) {
+                      val o = y * W
+                      for (x in 0 until W) {
+                          if ((mb[o + x].toInt() and 255) > 8) {
+                              if (x < x0) x0 = x
+                              if (x > x1) x1 = x
+                              if (y < y0) y0 = y
+                              if (y > y1) y1 = y
+                          }
+                      }
+                  }
+                  if (x1 < 0) { onMsg?.invoke("Brush over what you want to copy first (Select)"); return false }
+                  val w = x1 - x0 + 1
+                  val h = y1 - y0 + 1
+                  if (w.toLong() * h > 8_000_000L) { onMsg?.invoke("That selection is too big to copy"); return false }
+                  val px = IntArray(w * h)
+                  b.getPixels(px, 0, w, x0, y0, w, h)
+                  val a0 = ByteArray(w * h)
+                  for (y in 0 until h) for (x in 0 until w) {
+                      val al = mb[(y0 + y) * W + (x0 + x)].toInt() and 255
+                      a0[y * w + x] = al.toByte()
+                      px[y * w + x] = (px[y * w + x] and 0xFFFFFF) or (al shl 24)
+                  }
+                  val lb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  lb.setPixels(px, 0, w, 0, 0, w, h)
+                  lw = w
+                  lh = h
+                  layerBmp = lb
+                  layerPx = px
+                  layerAlpha0 = a0
+                  layerRot = 0f
+                  layerScaleCur = 1f
+                  quad[0] = x0.toFloat(); quad[1] = y0.toFloat()
+                  quad[2] = (x1 + 1).toFloat(); quad[3] = y0.toFloat()
+                  quad[4] = (x1 + 1).toFloat(); quad[5] = (y1 + 1).toFloat()
+                  quad[6] = x0.toFloat(); quad[7] = (y1 + 1).toFloat()
+                  clearMask()
+                  invalidate()
+                  return true
               }
 
               /** Shows the mask as it would be after Grow (g > 0) or shrink (g < 0). null turns the preview off. */
@@ -3073,6 +3251,10 @@ jobs:
               private var wandOn by mutableStateOf(false)
               private var boxTool by mutableStateOf(false)
               private var warpMode by mutableIntStateOf(0)
+              private var patchTool by mutableIntStateOf(0)
+              private var layerTool by mutableIntStateOf(0)
+              private var layerScaleUi by mutableFloatStateOf(1f)
+              private var blendUi by mutableFloatStateOf(0f)
               private var healReach by mutableFloatStateOf(2f)
               private var healMatch by mutableFloatStateOf(1f)
               private var wandMode by mutableIntStateOf(0)
@@ -3166,6 +3348,9 @@ jobs:
                   view.wandOn = wandOn
                   view.boxTool = boxTool
                   view.warpMode = warpMode
+                  view.patchTool = patchTool
+                  view.layerTool = layerTool
+                  view.blend = blendUi
                   view.opacity = opac
                   view.drawColor = drawColor
                   view.lineMode = lineMode
@@ -3196,7 +3381,7 @@ jobs:
                       M_CLONE -> "Clone: tap Source, tap the spot to copy from, then paint"
                       M_HEAL -> "Heal: drag a box over the spot, move its corners to fit, then Heal"
                       M_WARP -> "Warp: Push moves pixels with your finger; Bloat, Pinch and Twirl work while you hold or drag"
-                      M_PATCH -> if (layerOn) "Patch: drag to move, drag corners to warp. Rotate and Opacity below, then Place" else "Patch: tap Image to load a photo. After Place, the brush erases parts of it"
+                      M_PATCH -> if (layerOn) "Patch: drag to move, drag corners for perspective. Rotate, Size, Opacity, Blend below, then Place" else "Patch: Select brushes what to copy, then Copy. Or tap Image to load another photo"
                       else -> "Draw: pick a color (or Pick from the photo), then draw"
                   }
               }
@@ -3411,17 +3596,30 @@ jobs:
               @Composable
               private fun PatchRows() {
                   Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                      Btn("Image", enabled = hasImg && !busy) { pickLayer.launch(arrayOf("image/*")) }
-                      Btn("Flip", enabled = layerOn, on = patchFlip) { patchFlip = !patchFlip; push() }
-                      Btn("Place", enabled = layerOn && !busy) {
+                      Btn("Image", enabled = hasImg && !busy && !layerOn, fs = 11) { pickLayer.launch(arrayOf("image/*")) }
+                      Btn("Copy", enabled = hasImg && !busy && !layerOn, fs = 11) {
+                          if (view.liftSelection()) {
+                              layerOn = true
+                              layerTool = 0
+                              layerRotUi = 0f
+                              layerScaleUi = 1f
+                              blendUi = 0f
+                              patchFlip = false
+                              push()
+                              status = "Copied. Drag to move it, drag corners for perspective, then Place"
+                          }
+                      }
+                      Btn("Flip", enabled = layerOn, on = patchFlip, fs = 11) { patchFlip = !patchFlip; push() }
+                      Btn("Place", enabled = layerOn && !busy, fs = 11) {
                           if (view.placeLayer()) {
                               layerOn = false
                               patchFlip = false
+                              patchTool = 2
                               push()
-                              status = "Placed. Brush over the patch to erase parts of it (Opacity = strength)"
+                              status = "Placed. Brush over the patch to erase parts of it (Strength = how much)"
                           }
                       }
-                      Btn("Cancel", enabled = layerOn) {
+                      Btn("Cancel", enabled = layerOn, fs = 11) {
                           view.discardLayer()
                           layerOn = false
                           patchFlip = false
@@ -3430,15 +3628,45 @@ jobs:
                       }
                   }
                   if (layerOn) {
-                      SliderRow("Rotate", layerRotUi, -180f..180f, layerRotUi.roundToInt().toString()) {
-                          layerRotUi = it
-                          view.setLayerRotation(it)
+                      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                          Btn("Move", on = layerTool == 0) { layerTool = 0; push(); status = "Move: drag it, drag corners for perspective" }
+                          Btn("Erase", on = layerTool == 1) { layerTool = 1; push(); status = "Erase: brush away parts of the layer" }
+                          Btn("Unerase", on = layerTool == 2) { layerTool = 2; push(); status = "Unerase: brush erased parts back" }
                       }
-                      SliderRow("Opacity", placeOp, 0.05f..1f, (placeOp * 100).roundToInt().toString() + "%") { placeOp = it; push() }
+                      if (layerTool == 0) {
+                          SliderRow("Rotate", layerRotUi, -180f..180f, layerRotUi.roundToInt().toString()) {
+                              layerRotUi = it
+                              view.setLayerRotation(it)
+                          }
+                          SliderRow("Size", layerScaleUi, 0.2f..3f, "%.2f".format(layerScaleUi)) {
+                              layerScaleUi = it
+                              view.scaleLayerTo(it)
+                          }
+                          SliderRow("Opacity", placeOp, 0.05f..1f, (placeOp * 100).roundToInt().toString() + "%") { placeOp = it; push() }
+                          SliderRow("Blend", blendUi, 0f..1f, (blendUi * 100).roundToInt().toString() + "%") { blendUi = it; push() }
+                      } else {
+                          BrushSliders()
+                      }
                   } else {
+                      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                          Btn("Select", on = patchTool == 0) {
+                              patchTool = 0; push()
+                              status = "Select: brush over what to copy, then tap Copy"
+                          }
+                          Btn("Unselect", on = patchTool == 1) {
+                              patchTool = 1; push()
+                              status = "Unselect: brush away part of the selection"
+                          }
+                          Btn("Erase", on = patchTool == 2) {
+                              patchTool = 2; push()
+                              status = "Erase: brush to take back parts of a placed patch"
+                          }
+                      }
                       SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
-                      SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
-                      SliderRow("Opacity", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
+                      if (patchTool == 2) {
+                          SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
+                          SliderRow("Strength", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
+                      }
                   }
               }
 
@@ -3673,6 +3901,9 @@ jobs:
                               layerOn = true
                               patchMove = true
                               layerRotUi = 0f
+                              layerScaleUi = 1f
+                              blendUi = 0f
+                              layerTool = 0
                               patchFlip = false
                               push()
                               busy = false
@@ -4114,7 +4345,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill14.yml bundle/ || true
+          cp .github/workflows/GreyFill15.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
