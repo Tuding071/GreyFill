@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - '.github/workflows/GreyFill15.yml'
+      - '.github/workflows/GreyFill16.yml'
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill15.yml') }}
+          key: gradle-greyfill-${{ hashFiles('.github/workflows/GreyFill16.yml') }}
           restore-keys: gradle-greyfill-
 
       - name: Generate project
@@ -1916,7 +1916,14 @@ jobs:
               }
 
               // ---------- box (quad) tool ----------
-              private fun boxEditing(): Boolean = (mode == M_MARK && boxTool) || mode == M_HEAL
+              /** In Patch (no layer yet) the selection tools work like the Mark tab: brush, unselect, wand, box. */
+              private fun selMode(): Boolean = mode == M_MARK || (mode == M_PATCH && layerPx == null && patchTool != 2)
+
+              private fun wandOnNow(): Boolean = if (mode == M_MARK) wandOn else (mode == M_PATCH && layerPx == null && patchTool == 3)
+
+              private fun boxToolNow(): Boolean = if (mode == M_MARK) boxTool else (mode == M_PATCH && layerPx == null && patchTool == 4)
+
+              private fun boxEditing(): Boolean = boxToolNow() || mode == M_HEAL
 
               private fun boxInside(x: Float, y: Float): Boolean {
                   var inside = false
@@ -2465,8 +2472,8 @@ jobs:
                       MotionEvent.ACTION_DOWN -> {
                           if (pickSource || pickColor) { doPick(e.x, e.y); gm = 0; return true }
                           if (lockedFn()) { gm = 0; return true }
-                          gm = if (mode == M_MARK || (mode == M_PATCH && patchTool < 2)) {
-                              if (mode == M_MARK && wandOn) { downX = e.x; downY = e.y; 4 } else { startStroke(e.x, e.y); 1 }
+                          gm = if (selMode()) {
+                              if (wandOnNow()) { downX = e.x; downY = e.y; 4 } else { startStroke(e.x, e.y); 1 }
                           } else if (startPixel(e.x, e.y)) 2 else 0
                       }
                       MotionEvent.ACTION_POINTER_DOWN -> {
@@ -3381,7 +3388,7 @@ jobs:
                       M_CLONE -> "Clone: tap Source, tap the spot to copy from, then paint"
                       M_HEAL -> "Heal: drag a box over the spot, move its corners to fit, then Heal"
                       M_WARP -> "Warp: Push moves pixels with your finger; Bloat, Pinch and Twirl work while you hold or drag"
-                      M_PATCH -> if (layerOn) "Patch: drag to move, drag corners for perspective. Rotate, Size, Opacity, Blend below, then Place" else "Patch: Select brushes what to copy, then Copy. Or tap Image to load another photo"
+                      M_PATCH -> if (layerOn) "Patch: drag to move, drag corners for perspective. Rotate, Size, Opacity, Blend below, then Place" else "Patch: select what to copy (Brush, Wand or Box), then Copy. Or tap Image to load another photo"
                       else -> "Draw: pick a color (or Pick from the photo), then draw"
                   }
               }
@@ -3649,23 +3656,48 @@ jobs:
                       }
                   } else {
                       Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                          Btn("Select", on = patchTool == 0) {
-                              patchTool = 0; push()
-                              status = "Select: brush over what to copy, then tap Copy"
+                          Btn("Brush", on = patchTool == 0, fs = 11) {
+                              patchTool = 0; view.boxClear(); push()
+                              status = "Brush: paint over what to copy, then tap Copy"
                           }
-                          Btn("Unselect", on = patchTool == 1) {
-                              patchTool = 1; push()
+                          Btn("Unselect", on = patchTool == 1, fs = 11) {
+                              patchTool = 1; view.boxClear(); push()
                               status = "Unselect: brush away part of the selection"
                           }
-                          Btn("Erase", on = patchTool == 2) {
-                              patchTool = 2; push()
+                          Btn("Wand", on = patchTool == 3, fs = 11) {
+                              patchTool = 3; view.boxClear(); push()
+                              status = "Wand: tap the area to select, drag Spread, then Copy"
+                          }
+                          Btn("Box", on = patchTool == 4, fs = 11) {
+                              patchTool = 4; push()
+                              status = "Box: drag a box, fit the corners, tap Add to select it, then Copy"
+                          }
+                          Btn("Erase", on = patchTool == 2, fs = 11) {
+                              patchTool = 2; view.boxClear(); push()
                               status = "Erase: brush to take back parts of a placed patch"
                           }
                       }
-                      SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
-                      if (patchTool == 2) {
-                          SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
-                          SliderRow("Strength", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
+                      if (patchTool == 3) {
+                          Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                              Btn("Color", on = wandMode == 0) { wandMode = 0; view.changeWandMode(0) }
+                              Btn("Object", on = wandMode == 1) { wandMode = 1; view.changeWandMode(1) }
+                              Btn("Both", on = wandMode == 2) { wandMode = 2; view.changeWandMode(2) }
+                          }
+                          SliderRow("Spread", wandSpread, 0f..1f, (wandSpread * 100).roundToInt().toString() + "%") {
+                              wandSpread = it
+                              view.changeWandSpread(it)
+                          }
+                      } else if (patchTool == 4) {
+                          Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                              Btn("Add", enabled = !busy) { view.boxApply(false) }
+                              Btn("Cut", enabled = !busy) { view.boxApply(true) }
+                          }
+                      } else {
+                          SliderRow("Size", brush, 4f..120f, brush.roundToInt().toString()) { brush = it; push() }
+                          if (patchTool == 2) {
+                              SliderRow("Soft", soft, 0f..1f, (soft * 100).roundToInt().toString() + "%") { soft = it; push() }
+                              SliderRow("Strength", flow, 0.05f..1f, (flow * 100).roundToInt().toString() + "%") { flow = it; push() }
+                          }
                       }
                   }
               }
@@ -4345,7 +4377,7 @@ jobs:
           mkdir -p bundle
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "bundle/GreyFill-${BUILD_NUMBER}.apk"
           cp -r app/src bundle/src
-          cp .github/workflows/GreyFill15.yml bundle/ || true
+          cp .github/workflows/GreyFill16.yml bundle/ || true
           cp cert.txt bundle/
           { echo "GreyFill build ${BUILD_NUMBER}"; date -u; echo "commit ${GITHUB_SHA}"; } > bundle/BUILD_INFO.txt
 
